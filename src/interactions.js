@@ -25,6 +25,8 @@ import { resolveAuthorContext } from "./identity.js";
 import { normalizeHmbCategory } from "./hmb-memory.js";
 import { getSecurityGuard } from "./security-guard.js";
 import { triggerSelfRestart } from "./process-manager.js";
+import { getAegisDrake } from "./aegis-drake.js";
+import { DEFAULT_AGY_MODELS, formatTelemetryDiscordMessage } from "./agy-session.js";
 
 /**
  * Builds standard action row buttons attached to Ash's replies.
@@ -497,11 +499,46 @@ export function getSlashCommandDefinitions() {
         .setDescription("Image engine or routing policy")
         .setRequired(false)
         .addChoices(
-          { name: "⚡ Auto (Google Nano Banana ➔ SD Failover)", value: "auto" },
-          { name: "🦾 Stable Diffusion (DreamShaper8 LCM)", value: "sd" },
+          { name: "⚡ Auto (Google Nano Banana ➔ Haven SD Failover)", value: "auto" },
+          { name: "🦾 Stable Diffusion (Local Haven SDXL / SDXS)", value: "sd" },
           { name: "🍌 Google Nano Banana / Imagen", value: "google" },
           { name: "🎨 Visual Card Synthesizer", value: "card" }
         )
+    )
+    .addStringOption(opt =>
+      opt
+        .setName("preset")
+        .setDescription("Local Stable Diffusion quality/speed tier")
+        .setRequired(false)
+        .addChoices(
+          { name: "⚡ Balanced — RealVisXL V5.0 Lightning (512p, 4-step)", value: "balanced" },
+          { name: "🚀 Fast — SDXS Tiny Distilled (~5s 1-step)", value: "fast" },
+          { name: "⚡✨ Progressive — Fast SDXS Draft ➔ XL Refine", value: "progressive" },
+          { name: "💎 Quality HD — RealVisXL V5.0 Lightning (768p, 6-step)", value: "quality" },
+          { name: "🎨 Stylized — DreamShaper XL v2 Turbo (768p, 6-step)", value: "stylized" },
+          { name: "🎞️ Legacy SD1.5 — DreamShaper 8 LCM", value: "ds8" },
+          { name: "🦄 Anime XL — Pony Diffusion V6 XL", value: "pony" }
+        )
+    )
+    .addStringOption(opt =>
+      opt
+        .setName("lora")
+        .setDescription("Optional LoRA filename/shorthand (e.g. add-detail-xl:0.7)")
+        .setRequired(false)
+    )
+    .addNumberOption(opt =>
+      opt
+        .setName("strength")
+        .setDescription("Img2Img / progressive refine denoising strength (0.1 - 1.0)")
+        .setMinValue(0.1)
+        .setMaxValue(1.0)
+        .setRequired(false)
+    )
+    .addAttachmentOption(opt =>
+      opt
+        .setName("image")
+        .setDescription("Optional source image for Img2Img remix")
+        .setRequired(false)
     )
     .addStringOption(opt =>
       opt
@@ -552,6 +589,72 @@ export function getSlashCommandDefinitions() {
         .setRequired(false)
     );
 
+  // 18. /model (Inspect or hot-swap active Gemini 4 / Orchestrator model)
+  const modelCommand = new SlashCommandBuilder()
+    .setName("model")
+    .setDescription("Inspect or hot-swap the active Gemini 4 / Orchestrator model and reasoning effort")
+    .addStringOption(opt =>
+      opt
+        .setName("name")
+        .setDescription("Model ID/alias (auto-discovered from agy models) or 'reset'")
+        .setRequired(false)
+        .setAutocomplete(true)
+    )
+    .addStringOption(opt =>
+      opt
+        .setName("scope")
+        .setDescription("Apply globally for Admin or strictly to this channel/thread")
+        .setRequired(false)
+        .addChoices(
+          { name: "👑 Sovereign Admin Default (Global)", value: "admin" },
+          { name: "📍 Current Channel / Thread Only", value: "channel" }
+        )
+    )
+    .addStringOption(opt =>
+      opt
+        .setName("effort")
+        .setDescription("Optional reasoning effort override (ignored on Orchestrator)")
+        .setRequired(false)
+        .addChoices(
+          { name: "Low", value: "low" },
+          { name: "Medium", value: "medium" },
+          { name: "High", value: "high" },
+          { name: "XHigh (eXtra High)", value: "xhigh" },
+          { name: "Max", value: "max" }
+        )
+    );
+
+  // 19. /drake (Aegis Cyber-Drake Companion Sentinel)
+  const drakeCommand = new SlashCommandBuilder()
+    .setName("drake")
+    .setDescription("Interact with Aegis, Ash's solid-state cyber-drake sentinel perched on UNIT 04")
+    .addSubcommand(sub =>
+      sub
+        .setName("vitals")
+        .setDescription("Inspect Aegis's telemetry, hard-light wing aura, optic glow, and plasma thermals")
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName("purge")
+        .setDescription("Trigger a solid-state plasma garbage collection sweep to /dev/null")
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName("pet")
+        .setDescription("Give Aegis a friendly pat on his chrome armor plating")
+    );
+
+  // 20. /quota (Admin-only live Antigravity quota & wall-clock latency telemetry)
+  const quotaCommand = new SlashCommandBuilder()
+    .setName("quota")
+    .setDescription("Inspect live Antigravity quota usage and per-turn wall-clock latency (Admin only)")
+    .addBooleanOption(opt =>
+      opt
+        .setName("refresh")
+        .setDescription("Force a fresh live check from `agy usage --json`")
+        .setRequired(false)
+    );
+
   const allCommands = [
     vitalsCommand,
     memoryCommand,
@@ -569,7 +672,10 @@ export function getSlashCommandDefinitions() {
     stickersCommand,
     chatCommand,
     askAshMenu,
-    restartCommand
+    restartCommand,
+    modelCommand,
+    drakeCommand,
+    quotaCommand
   ];
 
   // Configure User App & Guild Install contexts
@@ -756,6 +862,48 @@ export async function handleInteraction(interaction, ctx) {
 
   try {
     // ══════════════════════════════════════════════════════════════════════
+    // 0. AUTOCOMPLETE INTERACTIONS (Dynamic live CLI model catalog)
+    // ══════════════════════════════════════════════════════════════════════
+    if (typeof interaction.isAutocomplete === "function" && interaction.isAutocomplete()) {
+      if (interaction.commandName === "model") {
+        const focused = (interaction.options?.getFocused?.() || "").trim().toLowerCase();
+        const fallbackCatalog = Array.isArray(agy?._cachedModels) && agy._cachedModels.length > 0
+          ? agy._cachedModels
+          : DEFAULT_AGY_MODELS;
+
+        // Keep within Discord's strict 3s autocomplete window even on cold CLI cache
+        let timerId = null;
+        const rawCatalog = typeof agy?.listAvailableModels === "function"
+          ? await Promise.race([
+              agy.listAvailableModels().catch(() => null),
+              new Promise(resolve => {
+                timerId = setTimeout(() => resolve(fallbackCatalog), 1800);
+                timerId.unref?.();
+              })
+            ]).finally(() => {
+              if (timerId) clearTimeout(timerId);
+            })
+          : fallbackCatalog;
+
+        const catalog = Array.isArray(rawCatalog) && rawCatalog.length > 0 ? rawCatalog : fallbackCatalog;
+        const candidates = [
+          { name: "🔄 Reset Override (Use Role Default)", value: "reset" },
+          ...catalog.map(m => ({
+            name: `${m.label || m.id} (${m.id})`.slice(0, 100),
+            value: String(m.id).slice(0, 100)
+          }))
+        ];
+
+        const filtered = focused
+          ? candidates.filter(c => c.name.toLowerCase().includes(focused) || c.value.toLowerCase().includes(focused))
+          : candidates;
+
+        await interaction.respond(filtered.slice(0, 25)).catch(() => {});
+      }
+      return;
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
     // A. BUTTON INTERACTIONS
     // ══════════════════════════════════════════════════════════════════════
     if (interaction.isButton()) {
@@ -839,11 +987,15 @@ export async function handleInteraction(interaction, ctx) {
         const mem = process.memoryUsage();
         const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
         const heapMb = (mem.heapUsed / 1024 / 1024).toFixed(1);
+        const engineSummary = typeof agy.getModelSummary === "function"
+          ? agy.getModelSummary(authorContext, { channelId: interaction.channelId })
+          : (config?.adminModel || "gemini-pro-orchestrator");
 
         await interaction.reply({
           content:
             `📊 **AG2 Discord Gateway Vitals**:\n` +
             `• **Bot Tag**: \`${client.user.tag}\`\n` +
+            `• **Active Engine**: \`${engineSummary}\`\n` +
             `• **Bound Session**: \`${agy.getSessionId() || "Dynamic (Auto-retained)"}\`\n` +
             `• **HMB Anchors**: \`${hmb.getMemoryCount()}\` (${config.hmbVaultPath})\n` +
             `• **Voice Channel**: ${voiceStatus?.connected ? `Connected (${voiceStatus.playerState}) 🎙️` : "Disconnected 🔇"}\n` +
@@ -1020,12 +1172,16 @@ export async function handleInteraction(interaction, ctx) {
         const mem = process.memoryUsage();
         const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
         const activeSession = agy.getSessionId(authorContext);
+        const engineSummary = typeof agy.getModelSummary === "function"
+          ? agy.getModelSummary(authorContext, { channelId: interaction.channelId })
+          : (config?.adminModel || "gemini-pro-orchestrator");
 
         await interaction.reply({
           content:
             `⚡ **AG2 Discord Gateway Status & Vitals**:\n` +
             `• **Identity**: \`${client.user.tag}\` (${client.user.id})\n` +
             `• **User**: \`${authorContext.canonicalTag}\` (\`${authorContext.id}\`)${authorContext.isImpersonating ? " ⚠️ *(Spoof Detected)*" : ""}\n` +
+            `• **Active Engine**: \`${engineSummary}\`\n` +
             `• **AG2 Session**: \`${activeSession || "Dynamic (Auto-retained)"}\`\n` +
             `• **Access Level**: ${authorContext.isAdmin ? "👑 Administrator" : "👤 Community Member"}\n` +
             `• **Memory Bank**: \`${hmb.getMemoryCount()}\` anchors in 64-bit binary vault\n` +
@@ -1412,9 +1568,19 @@ export async function handleInteraction(interaction, ctx) {
             hmb.saveToHmb(config.hmbVaultPath);
             console.log(`[HMB Auto-Commit] Compact summary saved to [SEMANTIC]: #${anchor.id}`);
           }
-          await interaction.editReply(cleanSummary || "✅ **Context Compaction Complete**: Intermediate logs pruned, core architectures preserved.");
+          const fallbackSummary = "✅ **Context Compaction Complete**: Intermediate logs pruned, core architectures preserved.";
+          const chunks = splitDiscordMessage(cleanSummary || fallbackSummary, config?.maxChunkLength || 1950);
+          if (chunks.length === 0) {
+            await interaction.editReply(fallbackSummary);
+          } else {
+            await interaction.editReply(chunks[0]);
+            for (let i = 1; i < chunks.length; i++) {
+              await interaction.followUp({ content: chunks[i] });
+            }
+          }
         } catch (err) {
-          await interaction.editReply(`⚠️ **Compaction Error**: ${err.message}`);
+          const safeErr = String(err?.message || "Unknown compaction error").slice(0, 1800);
+          await interaction.editReply(`⚠️ **Compaction Error**: ${safeErr}`);
         }
         return;
       }
@@ -1505,23 +1671,42 @@ export async function handleInteraction(interaction, ctx) {
       if (commandName === "imagine") {
         const prompt = interaction.options.getString("prompt");
         const style = interaction.options.getString("style") || "concept-art";
-        const engine = interaction.options.getString("engine") || "auto";
+        const rawEngine = interaction.options.getString("engine") || "auto";
+        const preset = interaction.options.getString("preset") || undefined;
+        const lora = interaction.options.getString("lora") || undefined;
+        const strength = interaction.options.getNumber("strength") ?? undefined;
+        const attachment = interaction.options.getAttachment("image") || null;
 
         await interaction.deferReply();
         try {
           const imgGen = imageGenerator || (await import("./image-generator.js")).getImageGenerator();
-          const genResult = await imgGen.generateImage(prompt, { style, engine });
+          const initImage = attachment?.url ? await imgGen.fetchInitImageBuffer(attachment.url) : undefined;
+          const progressive = preset === "progressive";
+          const engine = (progressive || lora || initImage) && rawEngine === "auto" ? "sd" : rawEngine;
 
-          let engineBadge = genResult.engine === "sd"
-            ? "Stable Diffusion [DreamShaper8 LCM] ⚡"
-            : genResult.engine === "google"
-              ? "Google Nano Banana 🍌"
-              : "Visual Card Synthesizer 🎨";
+          const reportProgress = imgGen.createThrottledProgressReporter(
+            (txt) => interaction.editReply({ content: txt }),
+            { label: progressive ? "Haven SD Progressive" : `Haven SD [${preset || "balanced"}]` }
+          );
 
-          if (genResult.routedFrom) {
-            engineBadge += ` *(Auto-routed from ${genResult.routedFrom} due to safety/policy block)*`;
-          }
+          const genResult = await imgGen.generateImage(prompt, {
+            style,
+            engine,
+            preset,
+            lora,
+            strength,
+            initImage,
+            progressive,
+            onProgress: engine === "sd" || progressive ? reportProgress : undefined,
+            onPreview: progressive ? async (draft) => {
+              await interaction.editReply({
+                content: `⚡ **Stage 1 Draft Ready** (${((draft.elapsedMs || 0) / 1000).toFixed(1)}s) — refining Stage 2...\n> *"${prompt}"*`,
+                files: [draft.imagePath]
+              }).catch(() => {});
+            } : undefined
+          });
 
+          const engineBadge = imgGen.formatEngineBadge(genResult);
           await interaction.editReply({
             content: `🎨 **Visual Synthesized**: \`${genResult.filename}\` (${style.toUpperCase()})\n> Engine: **${engineBadge}**\n> *"${prompt}"*`,
             files: [genResult.imagePath]
@@ -1604,6 +1789,130 @@ export async function handleInteraction(interaction, ctx) {
           reason
         });
         return;
+      }
+
+      // 17. /model
+      if (commandName === "model") {
+        const nameOpt = interaction.options.getString("name");
+        const scopeOpt = interaction.options.getString("scope") || "admin";
+        const effortOpt = interaction.options.getString("effort");
+
+        if (!nameOpt && !effortOpt) {
+          const activeSummary = agy.getModelSummary(authorContext, { channelId: interaction.channelId });
+          if (!authorContext.isAdmin) {
+            await interaction.reply({
+              content:
+                `🧠 **Active AG2 Model Engine**: \`${activeSummary}\`\n` +
+                `• **Routing Tier**: ${authorContext.isCollaborator ? "🤝 Collaborator" : "👤 Community Member"}\n` +
+                `• **Session Preserved**: \`${agy.getSessionId(authorContext, { channelId: interaction.channelId }) || "Dynamic"}\``
+            });
+            return;
+          }
+
+          const catalog = await agy.listAvailableModels();
+          const adminEngine = agy.getModelSummary({ isAdmin: true });
+          const collabEngine = agy.getModelSummary({ isAdmin: false, isCollaborator: true });
+          const communityEngine = agy.getModelSummary({ isAdmin: false, isCollaborator: false });
+          const channelOverride = agy.contextModels?.get(interaction.channelId);
+
+          await interaction.reply({
+            content:
+              `🧠 **AG2 Gemini 4 Model Routing Status**:\n` +
+              `• **Your Active Engine**: \`${activeSummary}\`\n` +
+              `• **Role Tiers**: 👑 Admin: \`${adminEngine}\` | 🤝 Collab: \`${collabEngine}\` | 👤 Community: \`${communityEngine}\`\n` +
+              (channelOverride ? `• **Channel Override (<#${interaction.channelId}>)**: \`${channelOverride}\`\n` : "") +
+              `• **CLI Catalog**: \`${catalog.length}\` models discovered via \`agy models\``
+          });
+          return;
+        }
+
+        if (!authorContext.isAdmin) {
+          await interaction.reply({
+            content: "⛔ **Permission Denied**: Only administrators can switch AG2 model routing.",
+            ephemeral: true
+          });
+          return;
+        }
+
+        const targetScope = scopeOpt === "channel" ? interaction.channelId : "admin";
+        const res = agy.setModel(targetScope, nameOpt, effortOpt);
+        const preservedSession = agy.getSessionId(authorContext, { channelId: interaction.channelId }) || "Dynamic (Auto-retained)";
+        const dynamicNote = res.orchestratorDynamicEffort
+          ? "\nℹ️ *Note: Orchestrator manages two-phase Plan-Execute depth dynamically, so manual effort was cleared.*"
+          : "";
+
+        await interaction.reply({
+          content:
+            `${res.reset ? "🔄 **Model Override Reset**" : "⚡ **Model Hot-Swapped**"}\n` +
+            `• **Scope**: ${res.scope === "admin" ? "👑 Sovereign Admin (Global)" : `📍 Channel <#${res.scope}>`}\n` +
+            `• **Active Engine**: \`${res.displayName} [${res.modelId}]${res.effort ? ` (effort: ${res.effort})` : ""}\`\n` +
+            `• **Preserved Session**: \`${preservedSession}\` (Worker recycle: \`${res.recycleState}\`)${dynamicNote}`
+        });
+        return;
+      }
+
+      // 18. /quota
+      if (commandName === "quota") {
+        if (!authorContext.isAdmin) {
+          await interaction.reply({
+            content: "⛔ **Permission Denied**: Only administrators can inspect AG2 quota and runtime telemetry.",
+            ephemeral: true
+          });
+          return;
+        }
+        const forceRefresh = Boolean(interaction.options.getBoolean("refresh"));
+        const canReplyFast = Boolean(!forceRefresh && agy._cachedQuota?.ok && (Date.now() - agy._cachedQuotaAt < 60000));
+        if (canReplyFast) {
+          const summary = await agy.getTelemetrySummary({ forceRefresh: false, wait: true, channelId: interaction.channelId });
+          await interaction.reply({ content: formatTelemetryDiscordMessage(summary) });
+          return;
+        }
+        await interaction.deferReply();
+        const summary = await agy.getTelemetrySummary({ forceRefresh, wait: true, channelId: interaction.channelId });
+        await interaction.editReply({ content: formatTelemetryDiscordMessage(summary) });
+        return;
+      }
+
+      // 19. /drake (Aegis Cyber-Drake Companion Sentinel)
+      if (commandName === "drake") {
+        const sub = interaction.options.getSubcommand();
+        const aegis = getAegisDrake();
+
+        if (sub === "vitals") {
+          const vitals = aegis.getVitals();
+          const embed = {
+            title: "🐉 Aegis — Cyber-Drake Sentinel Vitals",
+            color: 0x00E5FF,
+            description: `**Designation**: \`${vitals.designation}\`\n**Perch**: \`${vitals.perch}\`\n**Posture**: \`${vitals.posture}\``,
+            fields: [
+              { name: "🪽 Wing Aura (Hard-Light)", value: vitals.wingAuraIntensity, inline: true },
+              { name: "👁️ Amber Optic Glow", value: vitals.amberOpticGlow, inline: true },
+              { name: "🔥 Core Plasma Temp", value: vitals.corePlasmaTemp, inline: true },
+              { name: "🧠 Heap Used", value: vitals.heapUsed, inline: true },
+              { name: "💾 Process RSS", value: vitals.rss, inline: true },
+              { name: "🛡️ Threats Vaporized", value: String(vitals.threatsVaporized), inline: true }
+            ],
+            footer: { text: "Solid-state companion • 100% Ring 0 Housebroken" }
+          };
+          await interaction.reply({ embeds: [embed] });
+          return;
+        }
+
+        if (sub === "purge") {
+          const res = aegis.plasmaPurge();
+          await interaction.reply({
+            content: `🔥 **[Aegis Drake]** Plasma Purge executed!\n• **Freed Memory**: \`${res.freedMb} MB\`\n• **Core Plasma Temp**: \`${res.coreTempK} K\`\n• **Destination**: \`${res.destination}\` (Clean)\n• **Posture**: \`${res.posture}\``
+          });
+          return;
+        }
+
+        if (sub === "pet") {
+          aegis.pulseCognition(1.0);
+          await interaction.reply({
+            content: `🐉 **Aegis** nuzzles your hand, his chrome armor pleasantly warm to the touch. His amber optical sensor pulses softly at 100% brightness and his translucent cyan wings flare with a content, low-frequency hum.`
+          });
+          return;
+        }
       }
 
       // Fallback for unhandled slash commands

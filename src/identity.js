@@ -67,3 +67,60 @@ export function resolveAuthorContext(user, member = null) {
       : `@${username}${displayName !== username ? ` ("${displayName}")` : ""}`
   };
 }
+
+/**
+ * Evaluates whether an inbound Discord message is an intentional invocation of the bot.
+ *
+ * Grounding & Rules:
+ * 1. Direct 1-on-1 DMs (ChannelType.DM / 1): Every message is an invocation since only the user and bot are present.
+ * 2. Multi-user Group DMs (ChannelType.GroupDM / 3): Ash shares the chat with multiple humans.
+ *    Requires an explicit @mention, reply, or nickname prefix so Ash does NOT butt into human chatter or double-post.
+ * 3. Guild Text Channels: Requires explicit @mention, reply to bot, or nickname prefix (unless auto-talk is active).
+ *
+ * @param {object} message
+ * @param {string} botId
+ * @param {object} [cfg]
+ * @param {boolean} [isReplyToBot=false]
+ * @returns {{ isExplicitInvocation: boolean, isDirectDM: boolean, isGroupDM: boolean, isDMBased: boolean, isMentioned: boolean, isReplyToBot: boolean, hasNicknamePrefix: boolean, cleanText: string }}
+ */
+export function evaluateInvocationCriteria(message, botId, cfg = config, isReplyToBot = false) {
+  const channelType = message?.channel?.type;
+  const isDMBased = Boolean(message?.channel?.isDMBased?.() || channelType === 1 || channelType === 3);
+  const isGroupDM = channelType === 3; // ChannelType.GroupDM
+  const isDirectDM = channelType === 1 || (isDMBased && !isGroupDM && !message?.guild);
+
+  const isMentioned = Boolean(
+    botId && (
+      message?.mentions?.users?.has?.(botId) ||
+      message?.mentions?.has?.(botId)
+    )
+  );
+
+  const rawNicknames = cfg?.nicknames || ["ash"];
+  const nickPattern = rawNicknames.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const nickPrefixRegex = new RegExp(`^(${nickPattern})[,:\\s?!.-]+`, "i");
+  const rawContent = message?.content || "";
+  const hasNicknamePrefix = nickPrefixRegex.test(rawContent.trim());
+
+  // In 1-on-1 private DMs, every message invokes Ash directly.
+  // In multi-user Group DMs, require an explicit mention, reply, or nickname prefix so Ash does not double-post or interrupt group chat between humans.
+  const isExplicitInvocation = isDirectDM || isMentioned || isReplyToBot || hasNicknamePrefix;
+
+  let cleanText = rawContent;
+  if (botId) {
+    cleanText = cleanText.replace(new RegExp(`<@!?${botId}>`, "g"), "").trim();
+  }
+  cleanText = cleanText.replace(nickPrefixRegex, "").trim();
+
+  return {
+    isExplicitInvocation,
+    isDirectDM,
+    isGroupDM,
+    isDMBased,
+    isMentioned,
+    isReplyToBot,
+    hasNicknamePrefix,
+    cleanText
+  };
+}
+

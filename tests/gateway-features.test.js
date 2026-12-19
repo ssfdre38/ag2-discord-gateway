@@ -12,6 +12,7 @@ process.env.NODE_ENV = "test";
 
 import assert from "assert";
 import fs from "fs";
+import http from "http";
 import path from "path";
 import { execFile } from "child_process";
 import { ReactionEngine } from "../src/reaction-engine.js";
@@ -185,7 +186,7 @@ async function run() {
 
   it("getSlashCommandDefinitions generates valid JSON schemas for Discord API", () => {
     const defs = getSlashCommandDefinitions();
-    assert.strictEqual(defs.length, 17);
+    assert.strictEqual(defs.length, 20);
 
     const names = defs.map(d => d.name);
     assert.deepStrictEqual(names, [
@@ -205,7 +206,10 @@ async function run() {
       "stickers",
       "chat",
       "Ask Ash",
-      "restart"
+      "restart",
+      "model",
+      "drake",
+      "quota"
     ]);
 
     const memCmd = defs.find(d => d.name === "memory");
@@ -214,6 +218,14 @@ async function run() {
     assert.ok(subNames.includes("stats"));
     assert.ok(subNames.includes("recall"));
     assert.ok(subNames.includes("remember"));
+
+    const drakeCmd = defs.find(d => d.name === "drake");
+    assert.ok(drakeCmd);
+    const drakeJson = drakeCmd.toJSON();
+    const drakeSubNames = drakeJson.options.map(o => o.name);
+    assert.ok(drakeSubNames.includes("vitals"));
+    assert.ok(drakeSubNames.includes("purge"));
+    assert.ok(drakeSubNames.includes("pet"));
 
     const voiceCmd = defs.find(d => d.name === "voice");
     const voiceJson = voiceCmd.toJSON();
@@ -258,6 +270,19 @@ async function run() {
     const wsJson = wsCmd.toJSON();
     assert.strictEqual(wsJson.options[0].name, "path");
     assert.strictEqual(wsJson.options[0].required, false);
+
+    const modelCmd = defs.find(d => d.name === "model");
+    const modelJson = modelCmd.toJSON();
+    assert.strictEqual(modelJson.name, "model");
+    assert.deepStrictEqual(modelJson.options.map(o => o.name), ["name", "scope", "effort"]);
+    assert.strictEqual(modelJson.options[0].required, false);
+    assert.strictEqual(modelJson.options[0].autocomplete, true);
+
+    const quotaCmd = defs.find(d => d.name === "quota");
+    const quotaJson = quotaCmd.toJSON();
+    assert.strictEqual(quotaJson.name, "quota");
+    assert.deepStrictEqual(quotaJson.options.map(o => o.name), ["refresh"]);
+    assert.strictEqual(quotaJson.options[0].required, false);
   });
 
   // ─── 3. VOICE MANAGER & COMPANION TESTS ────────────────────────────────
@@ -580,25 +605,61 @@ async function run() {
     assert.ok(status.engines.google);
     assert.ok(status.engines.card);
     assert.strictEqual(status.engines.sd.type, "local_cpp");
-    assert.strictEqual(status.engines.sd.modelName, "DreamShaper8_LCM_q8_0.gguf");
+    assert.strictEqual(status.engines.sd.modelName, "realvisxl-v5.0-lightning-Q4_K_S.gguf");
     assert.strictEqual(status.engines.sd.available, true);
-    assert.strictEqual(status.engines.sd.taesdAvailable, true);
+    assert.strictEqual(status.engines.sd.vaeAvailable, true);
+    assert.strictEqual(status.engines.sd.vaeName, "sdxl_vae-fp16-fix.safetensors");
+    assert.strictEqual(status.engines.sd.preset, "balanced");
+    assert.ok(Array.isArray(status.engines.sd.presets));
+    assert.ok(status.engines.sd.presets.includes("fast"));
+    assert.ok(status.engines.sd.presets.includes("quality"));
 
-    // 2. Directives with engine selectors
-    const testDirectives = "[IMAGE_SD: Cyberpunk Alley | style=neon] and [IMAGE_GOOGLE: Serene Waterfall] and [IMAGE: Cyber Matrix | sd | size=512x512] and [NANO_BANANA: Cyber Dragon]";
+    // 1b. Preset resolution verification
+    const fastCfg = imgGen.resolveSdOptions({ preset: "fast" });
+    assert.strictEqual(fastCfg.steps, 1);
+    assert.strictEqual(fastCfg.samplingMethod, "euler_a");
+    assert.ok(fastCfg.modelPath.endsWith("sdxs-512-tinySDdistilled_Q8_0.gguf"));
+
+    const qualityCfg = imgGen.resolveSdOptions({ preset: "quality" });
+    assert.strictEqual(qualityCfg.width, 768);
+    assert.strictEqual(qualityCfg.height, 768);
+    assert.strictEqual(qualityCfg.steps, 6);
+    assert.strictEqual(qualityCfg.scheduler, "sgm_uniform");
+
+    const stylizedCfg = imgGen.resolveSdOptions({ preset: "stylized" });
+    assert.ok(stylizedCfg.modelPath.endsWith("dreamshaper-xl-v2-turbo-Q4_K_S.gguf"));
+    assert.strictEqual(stylizedCfg.cfgScale, 1.5);
+
+    // 2. Directives with engine selectors and native parameters (including LoRA, strength, progressive)
+    const testDirectives = "[IMAGE_SD: Cyberpunk Alley | style=neon | lora=add-detail-xl:0.7] and [IMAGE_GOOGLE: Serene Waterfall] and [IMAGE: Cyber Matrix | sd | progressive | steps=4 | strength=0.6 | size=512x512 | seed=42] and [NANO_BANANA: Cyber Dragon]";
     const { cleanText, directives } = imgGen.extractImageDirectives(testDirectives);
     assert.strictEqual(cleanText, "and and and");
     assert.strictEqual(directives.length, 4);
     assert.strictEqual(directives[0].engine, "sd");
     assert.strictEqual(directives[0].prompt, "Cyberpunk Alley");
+    assert.strictEqual(directives[0].lora, "add-detail-xl:0.7");
     assert.strictEqual(directives[1].engine, "google");
     assert.strictEqual(directives[1].prompt, "Serene Waterfall");
     assert.strictEqual(directives[2].engine, "sd");
     assert.strictEqual(directives[2].prompt, "Cyber Matrix");
+    assert.strictEqual(directives[2].progressive, true);
+    assert.strictEqual(directives[2].steps, 4);
+    assert.strictEqual(directives[2].strength, 0.6);
+    assert.strictEqual(directives[2].seed, 42);
     assert.strictEqual(directives[2].width, 512);
     assert.strictEqual(directives[2].height, 512);
     assert.strictEqual(directives[3].engine, "google");
     assert.strictEqual(directives[3].prompt, "Cyber Dragon");
+
+    // 2b. LoRA normalization & Progressive option resolution
+    const proCfg = imgGen.resolveSdOptions({ preset: "progressive", lora: "add-detail-xl:0.8, ghibli_style_v1:0.6", strength: 0.55 });
+    assert.strictEqual(proCfg.progressive, true);
+    assert.strictEqual(proCfg.preset, "balanced");
+    assert.strictEqual(proCfg.strength, 0.55);
+    assert.deepStrictEqual(proCfg.loras, [
+      { path: "add-detail-xl", multiplier: 0.8 },
+      { path: "ghibli_style_v1", multiplier: 0.6 }
+    ]);
 
     // 3. Safety/Policy block detection
     assert.strictEqual(imgGen.isSafetyOrPolicyBlock("SAFETY: Prompt violates safety filters"), true);
@@ -625,7 +686,7 @@ async function run() {
       return {
         success: true,
         engine: "sd",
-        model: "DreamShaper8_LCM_q8_0",
+        model: "realvisxl-v5.0-lightning-Q4_K_S.gguf",
         imagePath: mockFile,
         filename: "mock_sd_failover.png",
         width: 512,
@@ -646,6 +707,219 @@ async function run() {
     try {
       if (fs.existsSync(result.imagePath)) fs.unlinkSync(result.imagePath);
     } catch {}
+  });
+
+  await itAsync("ImageGenerator progressive 2-stage emits fast preview before refined XL image", async () => {
+    const imgGen = new ImageGenerator();
+    imgGen.isSdAvailable = () => true;
+    const calls = [];
+    const previews = [];
+
+    const origImpl = imgGen.generateWithStableDiffusion.bind(imgGen);
+    imgGen.generateWithStableDiffusion = async (prompt, opts = {}) => {
+      if (opts._skipProgressive) {
+        calls.push({ preset: opts.preset, initImage: opts.initImage, strength: opts.strength, lora: opts.lora });
+        const mockFile = path.join(imgGen.outputDir, `mock_stage_${calls.length}.png`);
+        fs.writeFileSync(mockFile, Buffer.from(`stage-${calls.length}`));
+        return {
+          success: true,
+          engine: "sd",
+          preset: opts.preset,
+          model: opts.preset === "fast" ? "sdxs-512" : "realvisxl-v5.0-lightning",
+          imagePath: mockFile,
+          filename: path.basename(mockFile),
+          width: 512,
+          height: 512,
+          elapsedMs: calls.length === 1 ? 3500 : 12000,
+          format: "png",
+          prompt
+        };
+      }
+      return await origImpl(prompt, opts);
+    };
+
+    const res = await imgGen.generateImage("Cyberpunk fox in Tokyo", {
+      engine: "sd",
+      preset: "progressive",
+      lora: "add-detail-xl:0.75",
+      strength: 0.62,
+      onPreview: (draft) => previews.push(draft)
+    });
+
+    assert.strictEqual(calls.length, 2);
+    assert.strictEqual(calls[0].preset, "fast");
+    assert.strictEqual(calls[1].preset, "balanced");
+    assert.strictEqual(calls[1].initImage, res.draftImagePath);
+    assert.strictEqual(calls[1].strength, 0.62);
+    assert.strictEqual(calls[1].lora, "add-detail-xl:0.75");
+    assert.strictEqual(previews.length, 1);
+    assert.strictEqual(previews[0].preset, "fast");
+    assert.strictEqual(res.progressive, true);
+    assert.ok(res.draftImagePath);
+
+    try {
+      if (fs.existsSync(res.draftImagePath)) fs.unlinkSync(res.draftImagePath);
+      if (fs.existsSync(res.imagePath)) fs.unlinkSync(res.imagePath);
+    } catch {}
+  });
+
+  await itAsync("ImageGenerator SSE streaming parses progress and complete events with LoRA/Img2Img", async () => {
+    const fakePngB64 = Buffer.from("fake-png-binary-payload-for-sse-verification").toString("base64");
+    let capturedSubmit = null;
+
+    const mockSseServer = http.createServer(async (req, res) => {
+      if (req.method === "GET" && req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/sdcpp/v1/img_gen") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        capturedSubmit = JSON.parse(body);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "job_mock_sse_1", status: "queued" }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/sdcpp/v1/jobs/job_mock_sse_1/events") {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+        res.write(`event: progress\ndata: ${JSON.stringify({ id: "job_mock_sse_1", status: "generating", progress: { stage: "sampling", completed: 2, total: 4, elapsed_ms: 4200 } })}\n\n`);
+        res.write(`event: complete\ndata: ${JSON.stringify({ id: "job_mock_sse_1", status: "completed", progress: { stage: "completed", completed: 4, total: 4, elapsed_ms: 8500 }, result: { images: [{ b64_json: fakePngB64 }] } })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise((resolve) => mockSseServer.listen(0, "127.0.0.1", resolve));
+    const { port } = mockSseServer.address();
+    const imgGen = new ImageGenerator({ sdServerUrl: `http://127.0.0.1:${port}` });
+    const progressUpdates = [];
+
+    try {
+      const res = await imgGen.generateWithStableDiffusionStream("neon samurai", {
+        preset: "balanced",
+        lora: "add-detail-xl:0.8",
+        initImage: Buffer.from("mock-source-png"),
+        strength: 0.55
+      }, (p) => progressUpdates.push(p));
+
+      assert.strictEqual(res.success, true);
+      assert.strictEqual(res.source, "sd-server-sse");
+      assert.strictEqual(res.img2img, true);
+      assert.strictEqual(progressUpdates.length, 1);
+      assert.strictEqual(progressUpdates[0].completed, 2);
+      assert.strictEqual(progressUpdates[0].percent, 50);
+      assert.ok(capturedSubmit);
+      assert.deepStrictEqual(capturedSubmit.lora, [{ path: "add-detail-xl", multiplier: 0.8 }]);
+      assert.strictEqual(capturedSubmit.strength, 0.55);
+      assert.ok(capturedSubmit.init_image);
+
+      try {
+        if (fs.existsSync(res.imagePath)) fs.unlinkSync(res.imagePath);
+      } catch {}
+    } finally {
+      mockSseServer.close();
+    }
+  });
+
+  await itAsync("ImageGenerator supports local Haven NB directives, /v1/nb/generate, and /api/upscale", async () => {
+    const imgGenProbe = new ImageGenerator();
+    const { directives } = imgGenProbe.extractImageDirectives("[IMAGE_NB_LOCAL: Glowing dragon | aspect=16:9 | enhance=true | upscale | session=s1]");
+    assert.strictEqual(directives.length, 1);
+    assert.strictEqual(directives[0].engine, "sd");
+    assert.strictEqual(directives[0].nb, true);
+    assert.strictEqual(directives[0].aspectRatio, "16:9");
+    assert.strictEqual(directives[0].enhance, true);
+    assert.strictEqual(directives[0].upscale, true);
+    assert.strictEqual(directives[0].sessionId, "s1");
+
+    const fakePngB64 = Buffer.from("fake-nb-png-payload").toString("base64");
+    const fakeUpB64 = Buffer.from("fake-upscaled-png-payload").toString("base64");
+    let capturedNbBody = null;
+    let capturedUpBody = null;
+
+    const mockNbServer = http.createServer(async (req, res) => {
+      if (req.method === "GET" && req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/nb/generate") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        capturedNbBody = JSON.parse(body);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          model: "dreamshaper-xl-v2-turbo-Q4_K_S.gguf",
+          b64_json: fakePngB64,
+          width: 896,
+          height: 512,
+          elapsed_ms: 4200,
+          output_format: "png",
+          plan: {
+            preset: "stylized",
+            enhanced_prompt: "expanded dragon",
+            aspect_ratio: "16:9",
+            width: 896,
+            height: 512,
+            loras: [{ name: "ghibli_style_v1", path: "@1234/ghibli_style_v1.safetensors", multiplier: 0.8 }]
+          }
+        }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/upscale") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        capturedUpBody = JSON.parse(body);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          upscaler: "RealESRGAN_x2plus",
+          scale: 2,
+          width: 1792,
+          height: 1024,
+          b64_json: fakeUpB64,
+          elapsed_ms: 1900
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise((resolve) => mockNbServer.listen(0, "127.0.0.1", resolve));
+    const { port } = mockNbServer.address();
+    const imgGen = new ImageGenerator({ sdServerUrl: `http://127.0.0.1:${port}` });
+
+    try {
+      const nbRes = await imgGen.generateWithStableDiffusion("Glowing dragon", {
+        nb: true,
+        aspectRatio: "16:9",
+        enhance: true,
+        sessionId: "s1"
+      });
+      assert.strictEqual(nbRes.source, "sd-server-nb");
+      assert.strictEqual(nbRes.width, 896);
+      assert.strictEqual(nbRes.height, 512);
+      assert.strictEqual(capturedNbBody.aspect_ratio, "16:9");
+      assert.strictEqual(capturedNbBody.session_id, "s1");
+      assert.strictEqual(nbRes.lorasApplied?.[0]?.multiplier, 0.8);
+      assert.ok(imgGen.formatEngineBadge(nbRes).includes("LoRA: ghibli_style_v1.safetensors:0.8"));
+
+      const upRes = await imgGen.upscaleImage(nbRes.imagePath, { upscaler: "RealESRGAN_x2plus" });
+      assert.strictEqual(upRes.source, "sd-server-upscale");
+      assert.strictEqual(upRes.scale, 2);
+      assert.strictEqual(upRes.width, 1792);
+      assert.ok(capturedUpBody.image);
+
+      try {
+        if (fs.existsSync(nbRes.imagePath)) fs.unlinkSync(nbRes.imagePath);
+        if (fs.existsSync(upRes.imagePath)) fs.unlinkSync(upRes.imagePath);
+      } catch {}
+    } finally {
+      mockNbServer.close();
+    }
   });
 
   // ─── 7. VOICE EAR / SPEECH RECOGNITION TESTS ───────────────────────────

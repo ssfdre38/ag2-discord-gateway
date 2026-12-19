@@ -5,6 +5,9 @@ node_modules/
 Thumbs.db
 data/*.hmb
 data/*.json
+data/*.jsonl
+data/*.pid
+data/*.log
 data/media_cache/
 data/artifacts/
 !data/.gitkeep

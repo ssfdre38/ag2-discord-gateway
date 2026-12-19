@@ -197,6 +197,92 @@ async function run() {
     }
   });
 
+  it("extractMediaItems detects audio attachments, Discord voice notes, and audio links", () => {
+    const mockMessage = {
+      content: "Check my vocal take https://example.com/takes/phantom_run.wav",
+      attachments: new Map([
+        ["a1", { url: "https://cdn.discordapp.com/attachments/1/voice-message.ogg", name: "voice-message.ogg", contentType: "audio/ogg", size: 42100, duration: 12.4 }],
+        ["a2", { url: "https://cdn.discordapp.com/attachments/1/forever_cover.mp3", name: "forever_cover.mp3", contentType: "", size: 120500 }]
+      ]),
+      embeds: [],
+      stickers: new Map()
+    };
+
+    const items = pipeline.extractMediaItems(mockMessage);
+    assert.strictEqual(items.length, 3, `Expected 3 audio items, got ${items.length}`);
+    assert(items.some(i => i.kind === "audio" && i.name === "voice-message.ogg" && i.durationSecs === 12.4));
+    assert(items.some(i => i.kind === "audio" && i.name === "forever_cover.mp3"));
+    assert(items.some(i => i.kind === "audio" && i.url.includes("phantom_run.wav")));
+  });
+
+  it("formatPromptInjection formats audio metadata and video extracted audio tracks", () => {
+    const mockRecords = [
+      {
+        kind: "audio",
+        localPath: "C:\\test\\vocal_take.wav",
+        listenPath: "C:\\test\\vocal_take_listen.mp3",
+        sizeBytes: 10240000,
+        durationSecs: 18.5,
+        codec: "pcm_s16le",
+        sampleRate: 48000
+      },
+      {
+        kind: "video",
+        localPath: "C:\\test\\singing_clip.mp4",
+        keyframePath: "C:\\test\\singing_clip_frame.png",
+        audioPath: "C:\\test\\singing_clip_audio.mp3",
+        sizeBytes: 2048000
+      }
+    ];
+
+    const injection = pipeline.formatPromptInjection(mockRecords);
+    assert(injection.includes("• 🎵 Audio: C:\\test\\vocal_take.wav"));
+    assert(injection.includes("18.5s"));
+    assert(injection.includes("pcm_s16le"));
+    assert(injection.includes("Listening Copy: C:\\test\\vocal_take_listen.mp3"));
+    assert(injection.includes("• 🎥 Video: C:\\test\\singing_clip.mp4"));
+    assert(injection.includes("Audio Track: C:\\test\\singing_clip_audio.mp3"));
+    assert(injection.includes("read_file"));
+  });
+
+  await itAsync("ffmpeg audio probe and listening MP3 proxy extraction run cleanly on synthetic audio/video", async () => {
+    const testWav = path.resolve(process.cwd(), "data", "test_media_cache", "synthetic_voice.wav");
+    const testMp4 = path.resolve(process.cwd(), "data", "test_media_cache", "synthetic_singing.mp4");
+    if (!fs.existsSync(path.dirname(testWav))) {
+      fs.mkdirSync(path.dirname(testWav), { recursive: true });
+    }
+    const { execFile } = await import("child_process");
+    await new Promise((resolve) => {
+      execFile("ffmpeg", [
+        "-nostdin", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        testWav
+      ], { timeout: 5000, windowsHide: true }, () => resolve());
+    });
+    await new Promise((resolve) => {
+      execFile("ffmpeg", [
+        "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+        "-f", "lavfi", "-i", "sine=frequency=330:duration=1",
+        "-c:v", "libx264", "-c:a", "aac", "-shortest", testMp4
+      ], { timeout: 8000, windowsHide: true }, () => resolve());
+    });
+
+    if (fs.existsSync(testWav)) {
+      const meta = await pipeline.prepareAudioRecord(testWav, fs.statSync(testWav).size);
+      assert(meta.durationSecs !== null && meta.durationSecs > 0.5, "Expected valid WAV duration from ffprobe");
+      assert.strictEqual(meta.sampleRate, 44100, "Expected 44100 Hz sample rate");
+      assert.strictEqual(meta.listenPath, null, "Small standard WAV should not need an extra MP3 proxy");
+      fs.unlinkSync(testWav);
+    }
+
+    if (fs.existsSync(testMp4)) {
+      const proxyAudio = await pipeline.extractAudioProxy(testMp4, "_audio.mp3");
+      assert(proxyAudio !== null && fs.existsSync(proxyAudio), "Expected MP3 audio extraction from MP4");
+      assert(fs.statSync(proxyAudio).size > 0, "Extracted MP3 must be non-empty");
+      fs.unlinkSync(testMp4);
+      fs.unlinkSync(proxyAudio);
+    }
+  });
+
   // Clean test directory
   const testDir = path.resolve(process.cwd(), "data", "test_media_cache");
   if (fs.existsSync(testDir)) {

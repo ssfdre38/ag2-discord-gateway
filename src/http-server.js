@@ -17,6 +17,8 @@ import { getCognitiveHeartbeat } from "./cognitive-heartbeat.js";
 import { registerSlashCommands } from "./interactions.js";
 import { getSecurityGuard } from "./security-guard.js";
 import { triggerSelfRestart } from "./process-manager.js";
+import { getYouTubeService } from "./youtube-service.js";
+import { DiscordAdminService } from "./discord-admin.js";
 
 // Dynamic loader for private YouTube Music extension (Local Hook)
 let getYouTubeMusicService = null;
@@ -42,6 +44,7 @@ export function createHttpActuationServer(
   securityGuard = null
 ) {
   const security = securityGuard || getSecurityGuard(config);
+  const discordAdmin = new DiscordAdminService({ client, config, agy, securityGuard: security });
   const parseJsonBody = (req) => {
     return new Promise((resolve, reject) => {
       let body = "";
@@ -343,6 +346,55 @@ export function createHttpActuationServer(
         return;
       }
 
+      // 3d-2. Live Model Inspection & Zero-Restart Hot-Swap
+      if (req.method === "GET" && pathname === "/api/model") {
+        if (!agy) {
+          sendJson(res, 503, { ok: false, error: "AgySessionManager not attached." });
+          return;
+        }
+        const channelId = searchParams.get("channelId") || undefined;
+        sendJson(res, 200, {
+          ok: true,
+          admin: agy.getModelSummary({ isAdmin: true }, { channelId }),
+          collaborator: agy.getModelSummary({ isAdmin: false, isCollaborator: true }, { channelId }),
+          community: agy.getModelSummary({ isAdmin: false, isCollaborator: false }, { channelId })
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/model") {
+        if (!agy) {
+          sendJson(res, 503, { ok: false, error: "AgySessionManager not attached." });
+          return;
+        }
+        const body = await parseJsonBody(req);
+        try {
+          const resObj = agy.setModel(body.scope || "admin", body.model || null, body.effort || null);
+          sendJson(res, 200, { ok: true, ...resObj });
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err.message });
+        }
+        return;
+      }
+
+      // 3d-3. Runtime Wall-Clock Latency & Antigravity Quota Telemetry
+      if (req.method === "GET" && (pathname === "/api/telemetry" || pathname === "/api/quota")) {
+        if (!agy) {
+          sendJson(res, 503, { ok: false, error: "AgySessionManager not attached." });
+          return;
+        }
+        const forceRefresh = ["1", "true", "yes"].includes(String(searchParams.get("refresh") || "").toLowerCase());
+        const channelId = searchParams.get("channelId") || undefined;
+        if (pathname === "/api/quota") {
+          const quota = await agy.getQuotaUsage({ forceRefresh, wait: true });
+          sendJson(res, quota.ok ? 200 : 502, { ok: quota.ok, quota });
+          return;
+        }
+        const summary = await agy.getTelemetrySummary({ forceRefresh, wait: true, channelId });
+        sendJson(res, 200, { ok: true, ...summary });
+        return;
+      }
+
       // 3e. Artifacts Listing
       if (req.method === "GET" && pathname === "/api/artifacts") {
         const artifactsDir = path.resolve(config.artifactDir || path.join(process.cwd(), "data", "artifacts"));
@@ -606,10 +658,22 @@ export function createHttpActuationServer(
         try {
           const genResult = await imgGen.generateImage(body.prompt, {
             engine: body.engine,
+            preset: body.preset,
+            quality: body.quality,
+            model: body.model,
             width: body.width,
             height: body.height,
             steps: body.steps,
-            cfgScale: body.cfgScale,
+            cfgScale: body.cfgScale ?? body.cfg_scale,
+            samplingMethod: body.samplingMethod ?? body.sampling_method,
+            scheduler: body.scheduler,
+            negativePrompt: body.negativePrompt ?? body.negative_prompt,
+            seed: body.seed,
+            lora: body.lora ?? body.loras,
+            loraWeight: body.loraWeight ?? body.lora_weight,
+            initImage: body.initImage ?? body.init_image,
+            strength: body.strength ?? body.denoisingStrength ?? body.denoising_strength,
+            progressive: Boolean(body.progressive),
             style: body.style,
             title: body.title,
             format: body.format
@@ -619,7 +683,7 @@ export function createHttpActuationServer(
           if (body.channelId) {
             const channel = await resolveChannel(body.channelId);
             if (channel) {
-              const engineLabel = genResult.engine === "sd" ? "Stable Diffusion [LCM] ⚡" : genResult.engine === "google" ? "Google Nano Banana 🍌" : "Visual Card 🎨";
+              const engineLabel = genResult.engine === "sd" ? `Haven SD [${genResult.model || "RealVisXL Lightning"}] ⚡` : genResult.engine === "google" ? "Google Nano Banana 🍌" : "Visual Card 🎨";
               const attachMsg = body.message || `🖼️ **Generated Visual**: \`${genResult.filename}\` (${engineLabel}${genResult.routedFrom ? " - failover from " + genResult.routedFrom : ""})`;
               sentMessage = await channel.send({
                 content: attachMsg,
@@ -947,6 +1011,153 @@ export function createHttpActuationServer(
         const result = await ytm.setupHeaders(body.headers);
         sendJson(res, 200, { ok: true, ...result });
         return;
+      }
+
+      // ─── General YouTube Discovery & Metadata Routes ──────────────────────────
+      if (pathname.startsWith("/api/youtube/")) {
+        if (config?.enableYouTube === false) {
+          sendJson(res, 503, { ok: false, error: "YouTube API integration is disabled in gateway config." });
+          return;
+        }
+
+        const yt = config?.youtubeService || getYouTubeService({
+          apiKey: config?.youtubeApiKey,
+          hl: config?.youtubeLanguage || "en",
+          gl: config?.youtubeRegion || "US"
+        });
+
+        if (req.method === "GET" && pathname === "/api/youtube/status") {
+          sendJson(res, 200, yt.getStatus());
+          return;
+        }
+
+        const ytActionRoutes = {
+          "/api/youtube/search": async () => {
+            const q = searchParams.get("q") || searchParams.get("query") || "";
+            if (!q) return { status: 400, payload: { ok: false, error: "Query parameter 'q' or 'query' is required." } };
+            const resData = await yt.search(q, {
+              type: searchParams.get("type") || "all",
+              limit: parseInt(searchParams.get("limit") || "10", 10)
+            });
+            return { status: resData.ok ? 200 : 400, payload: resData };
+          },
+          "/api/youtube/video": async () => {
+            const id = searchParams.get("id") || searchParams.get("videoId") || searchParams.get("url") || "";
+            if (!id) return { status: 400, payload: { ok: false, error: "Query parameter 'id' or 'videoId' is required." } };
+            const resData = await yt.getVideoDetails(id, {
+              relatedLimit: parseInt(searchParams.get("relatedLimit") || "8", 10)
+            });
+            return { status: resData.ok ? 200 : 400, payload: resData };
+          },
+          "/api/youtube/channel": async () => {
+            const id = searchParams.get("id") || searchParams.get("handle") || searchParams.get("url") || "";
+            if (!id) return { status: 400, payload: { ok: false, error: "Query parameter 'id' or 'handle' is required." } };
+            const resData = await yt.getChannel(id, {
+              limit: parseInt(searchParams.get("limit") || "10", 10)
+            });
+            return { status: resData.ok ? 200 : 400, payload: resData };
+          },
+          "/api/youtube/playlist": async () => {
+            const id = searchParams.get("id") || searchParams.get("playlistId") || searchParams.get("url") || "";
+            if (!id) return { status: 400, payload: { ok: false, error: "Query parameter 'id' or 'playlistId' is required." } };
+            const resData = await yt.getPlaylist(id, {
+              limit: parseInt(searchParams.get("limit") || "25", 10)
+            });
+            return { status: resData.ok ? 200 : 400, payload: resData };
+          },
+          "/api/youtube/recommendations": async () => {
+            const id = searchParams.get("id") || searchParams.get("videoId") || searchParams.get("url") || "";
+            if (!id) return { status: 400, payload: { ok: false, error: "Query parameter 'id' or 'videoId' is required." } };
+            const resData = await yt.getRecommendations(id, {
+              limit: parseInt(searchParams.get("limit") || "10", 10)
+            });
+            return { status: resData.ok ? 200 : 400, payload: resData };
+          }
+        };
+
+        if (req.method === "GET" && ytActionRoutes[pathname]) {
+          const out = await ytActionRoutes[pathname]();
+          sendJson(res, out.status, out.payload);
+          return;
+        }
+      }
+
+      // ─── Discord Server Admin Control API (Strictly Locked to ADMIN_USERS) ───
+      if (pathname.startsWith("/api/admin/")) {
+        const body = req.method === "POST" ? await parseJsonBody(req) : {};
+        const actionName = pathname === "/api/admin/execute"
+          ? String(body?.action || "").trim()
+          : pathname.replace("/api/admin/", "").replace(/-/g, "_");
+
+        const auth = discordAdmin.authorizeRequest({
+          req,
+          body,
+          queryParams: searchParams,
+          action: actionName
+        });
+        if (!auth.allowed) {
+          sendJson(res, auth.statusCode || 403, { ok: false, error: auth.error });
+          return;
+        }
+
+        const mapAdminErrorStatus = (err) => {
+          const msg = String(err?.message || "");
+          if (err?.code === 50013 || /guard:|Missing Permissions/i.test(msg)) return 403;
+          if (/not found/i.test(msg)) return 404;
+          if (/required|Unsupported|must be|Provide|Multiple guilds|Unknown Discord permission/i.test(msg)) return 400;
+          return 500;
+        };
+
+        try {
+          if (req.method === "GET" && pathname === "/api/admin/status") {
+            const result = await discordAdmin.getAdminStatus(searchParams.get("guildId") || null);
+            sendJson(res, 200, result);
+            return;
+          }
+
+          if (req.method === "GET" && pathname === "/api/admin/audit") {
+            const limit = searchParams.get("limit") ? parseInt(searchParams.get("limit"), 10) : 25;
+            sendJson(res, 200, { ok: true, entries: discordAdmin.getGatewayAuditLog(limit) });
+            return;
+          }
+
+          if (req.method === "GET" && (
+            pathname === "/api/admin/channels" ||
+            pathname === "/api/admin/roles" ||
+            pathname === "/api/admin/members" ||
+            pathname === "/api/admin/audit-logs"
+          )) {
+            const getActionMap = {
+              "/api/admin/channels": "channels",
+              "/api/admin/roles": "roles",
+              "/api/admin/members": "members",
+              "/api/admin/audit-logs": "audit_logs"
+            };
+            const params = {
+              guildId: searchParams.get("guildId") || undefined,
+              channelId: searchParams.get("channelId") || undefined,
+              query: searchParams.get("query") || undefined,
+              limit: searchParams.get("limit") !== null ? Number(searchParams.get("limit")) : undefined,
+              actionType: searchParams.get("actionType") !== null ? Number(searchParams.get("actionType")) : undefined
+            };
+            const result = await discordAdmin.executeAction(getActionMap[pathname], params, auth);
+            sendJson(res, 200, result);
+            return;
+          }
+
+          if (req.method === "POST" && pathname === "/api/admin/execute") {
+            if (!body.action || typeof body.action !== "string") {
+              sendJson(res, 400, { ok: false, error: "Field 'action' is required." });
+              return;
+            }
+            const result = await discordAdmin.executeAction(body.action, body, auth);
+            sendJson(res, 200, result);
+            return;
+          }
+        } catch (adminErr) {
+          sendJson(res, mapAdminErrorStatus(adminErr), { ok: false, error: adminErr.message });
+          return;
+        }
       }
 
       // 404 Route Not Found

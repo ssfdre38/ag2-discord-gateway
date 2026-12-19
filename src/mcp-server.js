@@ -12,14 +12,30 @@ const HTTP_PORT = parseInt(process.env.HTTP_PORT || "18895", 10);
 const HTTP_HOST = process.env.HTTP_HOST || "127.0.0.1";
 const BASE_URL = `http://${HTTP_HOST}:${HTTP_PORT}`;
 
-// Dynamically load optional local extensions (e.g. private YouTube Music tools)
+// Dynamically load optional local extensions (YouTube Music & YouTube API tools)
 let extraTools = [];
-let extraHandler = null;
+const extensionDispatchers = [];
 try {
   const ytmMcp = await import("./ytmusic-mcp.js").catch(() => null);
   if (ytmMcp) {
-    extraTools = ytmMcp.YTMUSIC_TOOLS || [];
-    extraHandler = ytmMcp.handleYtMusicToolCall || null;
+    extraTools.push(...(ytmMcp.YTMUSIC_TOOLS || []));
+    if (ytmMcp.handleYtMusicToolCall) {
+      extensionDispatchers.push({ prefix: "ytmusic_", handler: ytmMcp.handleYtMusicToolCall });
+    }
+  }
+  const ytMcp = await import("./youtube-mcp.js").catch(() => null);
+  if (ytMcp) {
+    extraTools.push(...(ytMcp.YOUTUBE_TOOLS || []));
+    if (ytMcp.handleYouTubeToolCall) {
+      extensionDispatchers.push({ prefix: "youtube_", handler: ytMcp.handleYouTubeToolCall });
+    }
+  }
+  const adminMcp = await import("./discord-admin-mcp.js").catch(() => null);
+  if (adminMcp) {
+    extraTools.push(...(adminMcp.DISCORD_ADMIN_TOOLS || []));
+    if (adminMcp.handleDiscordAdminToolCall) {
+      extensionDispatchers.push({ prefix: "ash_discord_admin", handler: adminMcp.handleDiscordAdminToolCall });
+    }
   }
 } catch {
   // Ignored if not present
@@ -176,8 +192,10 @@ async function callGateway(endpoint, method = "GET", body = null) {
 }
 
 async function handleToolCall(name, args) {
-  if (extraHandler && name.startsWith("ytmusic_")) {
-    return await extraHandler(name, args, callGateway);
+  for (const ext of extensionDispatchers) {
+    if (name.startsWith(ext.prefix)) {
+      return await ext.handler(name, args, callGateway);
+    }
   }
 
   switch (name) {

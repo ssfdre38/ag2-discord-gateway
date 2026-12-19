@@ -2,11 +2,17 @@ import {
   Client,
   GatewayIntentBits,
   Partials,
-  ActivityType
+  ActivityType,
+  ChannelType
 } from "discord.js";
 import fs from "fs";
 import { config } from "./config.js";
-import { AgySessionManager } from "./agy-session.js";
+import {
+  AgySessionManager,
+  formatQuotaSummaryLine,
+  formatTelemetryDiscordMessage,
+  formatTurnTelemetryLine
+} from "./agy-session.js";
 import { HmbMemoryEngine, parseMemoryTag, normalizeHmbCategory } from "./hmb-memory.js";
 import { createHttpActuationServer } from "./http-server.js";
 import { getMediaPipeline } from "./media-pipeline.js";
@@ -19,7 +25,7 @@ import {
   handleInteraction
 } from "./interactions.js";
 import { splitDiscordMessage } from "./text-chunker.js";
-import { resolveAuthorContext } from "./identity.js";
+import { resolveAuthorContext, evaluateInvocationCriteria } from "./identity.js";
 import { cleanTextForSpeech, formatSpeakerSnippet } from "./speech-cleaner.js";
 import { getDiagramRenderer } from "./diagram-renderer.js";
 import { getPresenceManager } from "./presence-manager.js";
@@ -28,7 +34,11 @@ import { getAudioGenerator } from "./audio-generator.js";
 import { getCognitiveHeartbeat } from "./cognitive-heartbeat.js";
 import { getBarrerVmcBridge } from "./barrer-bridge.js";
 import { getSecurityGuard } from "./security-guard.js";
+import { getAegisDrake } from "./aegis-drake.js";
 import { triggerSelfRestart } from "./process-manager.js";
+import { handleYouTubeCommand } from "./youtube-bot.js";
+import { getYouTubeService, extractVideoId } from "./youtube-service.js";
+import { DiscordAdminService } from "./discord-admin.js";
 
 // Dynamic loader for private YouTube Music extension (Local Hook)
 let handleYtMusicCommand = null;
@@ -138,6 +148,54 @@ async function getEnrichedYtMusicContext(displayName, promptText) {
   return sections.length > 0 ? sections.join("\n\n") : null;
 }
 
+const ytLinkCache = new Map();
+
+async function getEnrichedYouTubeLinkContext(promptText) {
+  if (config.enableYouTube === false || !promptText) return null;
+  const matches = promptText.match(/https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?[^\s<>]+|shorts\/[A-Za-z0-9_-]{11}|live\/[A-Za-z0-9_-]{11})|youtu\.be\/[A-Za-z0-9_-]{11}[^\s<>]*)/gi);
+  if (!matches?.length) return null;
+
+  const videoIds = [...new Set(matches.map(u => extractVideoId(u.replace(/[.,;:!?)]+$/, ""))).filter(Boolean))].slice(0, 2);
+  if (videoIds.length === 0) return null;
+
+  const yt = getYouTubeService({
+    apiKey: config.youtubeApiKey,
+    hl: config.youtubeLanguage,
+    gl: config.youtubeRegion
+  });
+
+  const blocks = [];
+  const now = Date.now();
+  for (const vid of videoIds) {
+    try {
+      const cached = ytLinkCache.get(vid);
+      let data = cached && now - cached.ts < 600000 ? cached.data : null;
+      if (!data) {
+        data = await Promise.race([
+          yt.getVideoDetails(vid, { relatedLimit: 3 }),
+          new Promise(resolve => setTimeout(() => resolve(null), 3500))
+        ]);
+        if (data?.ok) {
+          if (ytLinkCache.size >= 100) ytLinkCache.delete(ytLinkCache.keys().next().value);
+          ytLinkCache.set(vid, { ts: now, data });
+        }
+      }
+      if (data?.ok && data.video) {
+        const v = data.video;
+        const summary = v.description ? v.description.replace(/\s+/g, " ").slice(0, 220) : "";
+        blocks.push(
+          `• Title: "${v.title}" (${v.offerHint || "Standard YouTube"})\n` +
+          `  Channel: ${v.author || "Unknown"} | Views: ${v.viewCount || "N/A"} | Date: ${v.publishedAt || "N/A"}\n` +
+          (summary ? `  Description: ${summary}\n` : "") +
+          `  URL: ${v.url}`
+        );
+      }
+    } catch {}
+  }
+
+  return blocks.length > 0 ? `[YouTube Link Context]:\n${blocks.join("\n")}` : null;
+}
+
 export function createDiscordBot() {
   const client = new Client({
     intents: [
@@ -145,7 +203,9 @@ export function createDiscordBot() {
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.DirectMessages,
-      GatewayIntentBits.GuildVoiceStates
+      GatewayIntentBits.GuildVoiceStates,
+      GatewayIntentBits.GuildModeration,
+      ...(config.enableGuildMembersIntent ? [GatewayIntentBits.GuildMembers] : [])
     ],
     partials: [Partials.Channel, Partials.Message]
   });
@@ -174,13 +234,21 @@ export function createDiscordBot() {
     config
   });
   const securityGuard = getSecurityGuard(config);
+  const discordAdmin = new DiscordAdminService({ client, config, agy, securityGuard });
+  const barrerBridge = getBarrerVmcBridge();
+  const aegisDrake = getAegisDrake({ vmcBridge: barrerBridge });
 
   let turnQueue = Promise.resolve();
   const lastChimeByChannel = new Map(); // channelId -> timestamp
   const autoTalkChannels = new Set(config.autoTalkChannels);
-  if (config.autoTalkMode && autoTalkChannels.size === 0 && config.allowedChannels.length > 0) {
-    for (const cid of config.allowedChannels) autoTalkChannels.add(cid);
-  }
+
+  client.on("error", (err) => {
+    console.error(`[Discord Client Error] ${err?.message || err}`);
+  });
+
+  client.on("shardError", (err, shardId) => {
+    console.error(`[Discord Shard ${shardId} Error] ${err?.message || err}`);
+  });
 
   client.once("ready", async () => {
     if (config.enableHmb) {
@@ -203,8 +271,12 @@ export function createDiscordBot() {
           agy,
           presenceManager,
           imageGenerator,
-          heartbeat
+          heartbeat,
+          securityGuard
         );
+        httpServer.on("error", (srvErr) => {
+          console.error(`[Actuation Server Error] ${srvErr.code || "ERR"}: ${srvErr.message}`);
+        });
         httpServer.listen(config.httpPort, config.httpHost, () => {
           // Listening locally
         });
@@ -236,9 +308,11 @@ export function createDiscordBot() {
     console.log(`║  Reactions     : ${config.enableAutonomousReactions ? "Active (Expressive Sentiment & Actuation) 🎭" : "Disabled"}`);
     console.log(`║  Rich Presence : Active (Dynamic Status & Progress Sync) 🎭         ║`);
     console.log(`║  Visual Egress : Active (Concept Visual Synthesis & Direct Attach) 🖼️ ║`);
+    console.log(`║  Aegis Sentinel: Active (Perched on ${aegisDrake.perchLocation}, Plasma GC ready) 🐉`);
     console.log(`║  Ambient Listen: Active (Cooldown: ${(config.ambientCooldownMs / 1000).toFixed(0)}s, Min Salience: ${config.ambientMinSalience}) 💬`);
     console.log(`║  Media Pipeline: Active (Images, GIFs, Tenor, ffmpeg keyframes) ║`);
     console.log(`║  Actuation API : ${config.enableHttpApi ? `Active (http://${config.httpHost}:${config.httpPort})` : "Disabled"}`);
+    console.log(`║  Discord Admin : ${config.enableDiscordAdmin !== false ? `Locked to ${config.adminUsers.length ? config.adminUsers.join(", ") : "NONE (Fail-Closed)"}` : "Disabled"}`);
     console.log(`║  Admin Users   : ${config.adminUsers.length ? config.adminUsers.join(", ") : "All Users (Open)"}`);
     console.log(`║  Safe Mode     : ${config.safeMode ? "Enabled (Non-admins sandboxed)" : "Disabled"}`);
     console.log(`║  Require @     : ${config.requireMention ? "Enabled (@Mention, Reply, or DM)" : "Disabled"}`);
@@ -350,6 +424,13 @@ export function createDiscordBot() {
       let spokenReplyBuffer = "";
       const turnOpts = {
         channelId,
+        replyChannelId: channelId,
+        channelName: client.channels?.cache?.get(channelId)?.name || null,
+        guildName: client.guilds?.cache?.get(guildId)?.name || null,
+        isDM: false,
+        isDirectDM: false,
+        isGroupDM: false,
+        isVoice: true,
         isAdmin: authorContext.isAdmin,
         onProgress: (readableStatus, toolName) => {
           presenceManager.setWorkingProgress(readableStatus || `Thinking for ${authorName}`, "online", "listening");
@@ -427,17 +508,24 @@ export function createDiscordBot() {
       }
     }
 
-    const isDM = message.channel.isDMBased();
+    // Perimeter packet inspection by Aegis Cyber-Drake
+    if (message.content) {
+      const threatCheck = aegisDrake.inspectThreat(message.content, message.author.tag);
+      if (!threatCheck.safe) {
+        console.warn(`[Aegis Drake] 🔥 Intercepted threat: ${threatCheck.drakeStatus}`);
+      }
+    }
+
+    const isDMBased = message.channel.isDMBased?.() ?? false;
+    const isDM = isDMBased;
 
     // 2. Filter allowed channels if configured (bypass if autotalk is explicitly active in channel)
     if (!isDM && config.allowedChannels.length > 0) {
       if (!config.allowedChannels.includes(message.channelId) && !autoTalkChannels.has(message.channelId)) return;
     }
 
-    // 3. Check invocation criteria
+    // 3. Check invocation criteria (discriminates 1-on-1 private DMs from multi-user Group DMs)
     const botId = client.user.id;
-    const isMentioned = message.mentions.users.has(botId);
-
     let isReplyToBot = false;
     if (message.reference?.messageId) {
       try {
@@ -446,11 +534,15 @@ export function createDiscordBot() {
       } catch {}
     }
 
-    const nickPattern = config.nicknames.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-    const nickPrefixRegex = new RegExp(`^(${nickPattern})[,:\\s?!.-]+`, "i");
-    const hasNicknamePrefix = nickPrefixRegex.test(message.content.trim());
+    const {
+      isExplicitInvocation,
+      isDirectDM,
+      isGroupDM,
+      isMentioned,
+      hasNicknamePrefix,
+      cleanText
+    } = evaluateInvocationCriteria(message, botId, config, isReplyToBot);
 
-    const isExplicitInvocation = isDM || isMentioned || isReplyToBot || hasNicknamePrefix;
     const authorContext = resolveAuthorContext(message.author, message.member);
     const authorName = authorContext.displayName;
 
@@ -478,11 +570,6 @@ export function createDiscordBot() {
         }
       }
     }
-
-    // 4. Clean prompt text
-    let cleanText = message.content;
-    cleanText = cleanText.replace(new RegExp(`<@!?${botId}>`, "g"), "").trim();
-    cleanText = cleanText.replace(nickPrefixRegex, "").trim();
 
     // ─── Proactive Ambient Listener ("Ash Chimes In") ────────────────────────
     const isAmbientChannel = !isDM && config.ambientChannels.includes(message.channelId);
@@ -523,7 +610,15 @@ export function createDiscordBot() {
               `Instruction: Chime in casually, playfully, and concisely as Ash with a brief 1-2 sentence response. Keep it organic and natural. Do NOT act like a generic AI assistant or repeat their words.`;
 
             let chimeBuffer = "";
-            for await (const delta of agy.runTurn(ambientPrompt, authorContext, { channelId: message.channelId })) {
+            for await (const delta of agy.runTurn(ambientPrompt, authorContext, {
+              channelId: message.channelId,
+              replyChannelId: message.channelId,
+              channelName: message.channel?.name || null,
+              guildName: message.guild?.name || null,
+              isDM: false,
+              isDirectDM: false,
+              isGroupDM: false
+            })) {
               chimeBuffer += delta;
             }
 
@@ -587,11 +682,15 @@ export function createDiscordBot() {
 
     if (commandLower === "!session" || commandLower === "session") {
       const activeId = agy.getSessionId(authorContext);
+      const engineSummary = typeof agy.getModelSummary === "function"
+        ? agy.getModelSummary(authorContext, { channelId: message.channel.id })
+        : (config?.adminModel || "gemini-pro-orchestrator");
       const spoofWarning = authorContext.isImpersonating
         ? "\n⚠️ **SECURITY WARNING**: Your server nickname mimics an administrator, but your Discord ID is non-administrative."
         : "";
       await message.reply(
         `🔗 **Active AG2 Session**: \`${activeId || "Dynamic Dedicated Session (Fresh)"}\`\n` +
+        `• **Active Engine**: \`${engineSummary}\`\n` +
         `• **User**: \`${authorContext.canonicalTag}\` (\`${authorContext.id}\`)\n` +
         `• **Display Name**: "${authorContext.displayName}"\n` +
         `• **Your Access Level**: ${isAdmin ? "👑 Administrator (Full Capabilities)" : "👤 Community Member (Sandboxed)"}\n` +
@@ -623,6 +722,71 @@ export function createDiscordBot() {
       }
       agy.resetSession(authorContext);
       await message.reply("🔄 **Session Unbound**: The gateway will spawn a fresh dedicated session on the next prompt.");
+      return;
+    }
+
+    if (commandLower === "!model" || commandLower === "!models" || commandLower.startsWith("!model ")) {
+      if (commandLower === "!model" || commandLower === "!models") {
+        const activeSummary = agy.getModelSummary(authorContext, { channelId: message.channel.id });
+        const tierDetails = isAdmin
+          ? `\n• **Tiers**: 👑 Admin: \`${agy.getModelSummary({ isAdmin: true })}\` | 🤝 Collab: \`${agy.getModelSummary({ isAdmin: false, isCollaborator: true })}\` | 👤 Community: \`${agy.getModelSummary({ isAdmin: false, isCollaborator: false })}\``
+          : "";
+        let telemetryDetails = "";
+        if (isAdmin && agy.lastTurnTelemetry) {
+          const stats = agy.getLatencyStats();
+          telemetryDetails += `\n• **Last Turn**: ${formatTurnTelemetryLine(agy.lastTurnTelemetry, stats.byModel[agy.lastTurnTelemetry.model])}`;
+        }
+        if (isAdmin && agy._cachedQuota?.ok) {
+          telemetryDetails += `\n• **Quota**: ${formatQuotaSummaryLine(agy._cachedQuota)}`;
+        }
+        await message.reply(
+          `🧠 **Active AG2 Model Engine**: \`${activeSummary}\`${tierDetails}${telemetryDetails}\n` +
+          `💡 *Switch anytime with \`!model orchestrator\`, \`!model carbon-high\`, \`!model hydro xhigh\`, or \`!model reset\`.*`
+        );
+        return;
+      }
+
+      if (!isAdmin) {
+        await message.reply("⛔ **Permission Denied**: Only authorized administrators can switch AG2 model routing.");
+        return;
+      }
+
+      const rawArgs = cleanText.slice("!model".length).trim().split(/\s+/).filter(Boolean);
+      const isChannelScope = rawArgs.includes("--channel");
+      const filteredArgs = rawArgs.filter(a => a !== "--channel");
+      const modelArg = filteredArgs[0] || null;
+      const effortArg = filteredArgs[1] || null;
+
+      try {
+        const res = agy.setModel(isChannelScope ? message.channel.id : "admin", modelArg, effortArg);
+        const preservedSession = agy.getSessionId(authorContext, { channelId: message.channel.id }) || "Dynamic (Auto-retained)";
+        const dynamicNote = res.orchestratorDynamicEffort
+          ? "\nℹ️ *Orchestrator manages Plan-Execute reasoning depth dynamically; manual effort was omitted.*"
+          : "";
+        await message.reply(
+          `${res.reset ? "🔄 **Model Override Reset**" : "⚡ **Model Hot-Swapped**"}\n` +
+          `• **Scope**: ${res.scope === "admin" ? "👑 Sovereign Admin (Global)" : `📍 Channel <#${res.scope}>`}\n` +
+          `• **Active Engine**: \`${res.displayName} [${res.modelId}]${res.effort ? ` (effort: ${res.effort})` : ""}\`\n` +
+          `• **Preserved Session**: \`${preservedSession}\` (Worker recycle: \`${res.recycleState}\`)${dynamicNote}`
+        );
+      } catch (err) {
+        await message.reply(`⚠️ **Model Switch Error**: ${err.message}`);
+      }
+      return;
+    }
+
+    if (commandLower === "!quota" || commandLower === "!usage" || commandLower === "!telemetry" || commandLower.startsWith("!quota ")) {
+      if (!isAdmin) {
+        await message.reply("⛔ **Permission Denied**: Only authorized administrators can inspect AG2 quota and runtime telemetry.");
+        return;
+      }
+      const forceRefresh = /\b(?:refresh|live|force)\b/i.test(cleanText);
+      try {
+        const summary = await agy.getTelemetrySummary({ forceRefresh, wait: true, channelId: message.channel.id });
+        await message.reply(formatTelemetryDiscordMessage(summary));
+      } catch (err) {
+        await message.reply(`⚠️ **Telemetry Error**: ${err.message}`);
+      }
       return;
     }
 
@@ -986,6 +1150,75 @@ export function createDiscordBot() {
       }
     }
 
+    // ─── General YouTube Search & Lookup Commands (!yt / !youtube) ───────────
+    if (config.enableYouTube !== false) {
+      try {
+        const ytHandled = await handleYouTubeCommand(message, cleanText);
+        if (ytHandled) return;
+      } catch (ytErr) {
+        console.error(`[YouTube Error] ${ytErr.message}`);
+        await message.reply(`⚠️ **YouTube Error**: ${ytErr.message}`);
+        return;
+      }
+    }
+
+    // ─── Discord Server Admin Status & Quick Inspect (Strictly Locked) ────
+    if (commandLower === "!admin" || commandLower.startsWith("!admin ")) {
+      if (!isAdmin) {
+        await message.reply("⛔ **Permission Denied**: Discord server administration is strictly locked to Daniel (`ADMIN_USERS`).");
+        return;
+      }
+
+      const subParts = cleanText.trim().split(/\s+/);
+      const subCmd = (subParts[1] || "status").toLowerCase();
+      const authCheck = discordAdmin.authorizeRequest({
+        body: { requestedBy: message.author.id },
+        action: `chat_admin_${subCmd}`
+      });
+      if (!authCheck.allowed) {
+        await message.reply(`⛔ **Permission Denied**: ${authCheck.error}`);
+        return;
+      }
+
+      const targetGuildId = message.guildId || subParts[2] || null;
+      try {
+        if (subCmd === "status" || subCmd === "perms" || subCmd === "permissions") {
+          const st = await discordAdmin.executeAction("status", { guildId: targetGuildId }, authCheck);
+          const lines = [`🛡️ **Discord Admin Status** (Locked to \`${config.adminUsers.join(", ") || "none"}\`)`];
+          for (const g of st.guilds) {
+            const keyPerms = ["Administrator", "ManageGuild", "ManageChannels", "ManageRoles", "ManageMessages", "KickMembers", "BanMembers", "ModerateMembers"]
+              .map(k => `${k}: ${g.permissions?.[k] ? "✅" : "❌"}`)
+              .join(" | ");
+            lines.push(`• **${g.guildName}** (\`${g.guildId}\`) — Top Role: **${g.highestRole?.name || "none"}** | Full Admin: ${g.isAdministrator ? "✅" : "❌"}`);
+            lines.push(`  ${keyPerms}`);
+          }
+          lines.push("💡 Ask Ash directly in chat to manage channels, roles, permissions, pins/purges, threads, invites, or moderation.");
+          await message.reply(lines.join("\n"));
+        } else if (subCmd === "audit") {
+          const logRes = await discordAdmin.executeAction("gateway_audit", { limit: 10 }, authCheck);
+          if (!logRes.entries?.length) {
+            await message.reply("📜 No gateway Discord admin mutations recorded yet.");
+          } else {
+            const rows = logRes.entries.map(e => `• \`${e.timestamp}\` | **${e.action}** by \`${e.actorId}\` -> \`${e.targetId || e.channelId || "-"}\`${e.reason ? ` (${e.reason})` : ""}`);
+            await message.reply(`📜 **Recent Gateway Admin Audit (${logRes.entries.length})**:\n${rows.join("\n")}`);
+          }
+        } else if (subCmd === "channels") {
+          const res = await discordAdmin.executeAction("channels", { guildId: targetGuildId, channelId: message.channelId }, authCheck);
+          const rows = res.channels.slice(0, 30).map(c => `• \`${c.id}\` | **#${c.name}** (${c.type})`);
+          await message.reply(`📁 **Channels in ${res.guildName}** (${res.count} total):\n${rows.join("\n")}`);
+        } else if (subCmd === "roles") {
+          const res = await discordAdmin.executeAction("roles", { guildId: targetGuildId, channelId: message.channelId }, authCheck);
+          const rows = res.roles.slice(0, 30).map(r => `• \`${r.id}\` | **${r.name}** (pos ${r.position}, ${r.color})`);
+          await message.reply(`🎭 **Roles in ${res.guildName}** (${res.count} total):\n${rows.join("\n")}`);
+        } else {
+          await message.reply("🛡️ Usage: `!admin [status|perms|channels|roles|audit]` — or ask Ash in natural language.");
+        }
+      } catch (adminErr) {
+        await message.reply(`⚠️ **Discord Admin Error**: ${adminErr.message}`);
+      }
+      return;
+    }
+
     // ─── HMB Memory Bank Commands ───────────────────────────────────────────
     if (commandLower === "!hmb" || commandLower === "!memory" || commandLower === "hmb" || commandLower === "memory") {
       const count = hmb.getMemoryCount();
@@ -1150,7 +1383,7 @@ export function createDiscordBot() {
       if (!rawArg || rawArg.toLowerCase() === "status" || rawArg.toLowerCase() === "engines" || rawArg.toLowerCase() === "help") {
         const engineInfo = imageGenerator.getEngineStatus();
         const sdStatus = engineInfo.engines.sd.available
-          ? `🟢 **Ready** (\`${engineInfo.engines.sd.modelName}\` // TAESD: ${engineInfo.engines.sd.taesdAvailable ? "Active ⚡" : "Inactive"})`
+          ? `🟢 **Ready** (\`${engineInfo.engines.sd.modelName}\` // Preset: \`${engineInfo.engines.sd.preset || "balanced"}\` // VAE: ${engineInfo.engines.sd.vaeAvailable ? engineInfo.engines.sd.vaeName : (engineInfo.engines.sd.taesdAvailable ? "TAESD ⚡" : "Embedded")})`
           : "🔴 **Unavailable**";
         const googleStatus = engineInfo.engines.google.available
           ? `🟢 **Ready** (\`${engineInfo.engines.google.model}\`)`
@@ -1158,24 +1391,52 @@ export function createDiscordBot() {
 
         await message.reply(
           `🖼️ **Autonomous Image Generation & Policy Router**\n` +
-          `• **Routing Policy**: \`${engineInfo.defaultEngine.toUpperCase()}\` *(Google Nano Banana ➔ Stable Diffusion LCM Failover)*\n` +
-          `• **Stable Diffusion (Local CPP)**: ${sdStatus}\n` +
+          `• **Routing Policy**: \`${engineInfo.defaultEngine.toUpperCase()}\` *(Google Nano Banana ➔ Haven SDXL Failover)*\n` +
+          `• **Stable Diffusion (Local Haven AVX2)**: ${sdStatus}\n` +
           `• **Google Nano Banana (Cloud)**: ${googleStatus}\n\n` +
           `**Usage Commands**:\n` +
           `• \`!image <prompt>\` — Auto-routes (tries Google, falls back to SD on policy/content refusal)\n` +
-          `• \`!image sd <prompt>\` — Force local Stable Diffusion (DreamShaper8 LCM)\n` +
+          `• \`!image sd <prompt>\` — Force local Stable Diffusion (\`balanced\` RealVisXL V5.0 Lightning)\n` +
+          `• \`!image fast <prompt>\` — Ultra-fast local ~5s 1-step (\`SDXS-512\`)\n` +
+          `• \`!image pro <prompt>\` — Progressive 2-stage (~4s SDXS draft ➔ XL refine with live SSE)\n` +
+          `• \`!image remix <prompt>\` *(+ attachment or reply)* — Img2Img remix (\`strength=0.65\`)\n` +
+          `• \`!image quality <prompt>\` — 768x768 HD (\`RealVisXL Lightning\`) or \`!image stylized <prompt>\` (\`DreamShaper XL\`)\n` +
+          `• Append \`| lora=add-detail-xl:0.7 | strength=0.6 | size=768x768\` to tune SD renders inline\n` +
           `• \`!image google <prompt>\` — Force Google Nano Banana / Imagen\n` +
           `• \`!image card <prompt>\` — Generate SVG/FFmpeg concept card`
         );
         return;
       }
 
-      // Determine target engine if prefixed
+      // Determine target engine & optional preset if prefixed
       let targetEngine = "auto";
+      let targetPreset = undefined;
+      let targetProgressive = false;
+      let isRemix = false;
       let promptArg = rawArg;
       if (/^(?:sd|local|diffusion)\s+/i.test(promptArg)) {
         targetEngine = "sd";
         promptArg = promptArg.replace(/^(?:sd|local|diffusion)\s+/i, "").trim();
+      } else if (/^(?:pro|progressive|2stage)\s+/i.test(promptArg)) {
+        targetEngine = "sd";
+        targetProgressive = true;
+        promptArg = promptArg.replace(/^(?:pro|progressive|2stage)\s+/i, "").trim();
+      } else if (/^(?:remix|img2img|edit)\s+/i.test(promptArg)) {
+        targetEngine = "sd";
+        isRemix = true;
+        promptArg = promptArg.replace(/^(?:remix|img2img|edit)\s+/i, "").trim();
+      } else if (/^(?:fast|sdxs|turbo)\s+/i.test(promptArg)) {
+        targetEngine = "sd";
+        targetPreset = "fast";
+        promptArg = promptArg.replace(/^(?:fast|sdxs|turbo)\s+/i, "").trim();
+      } else if (/^(?:quality|hq|hd)\s+/i.test(promptArg)) {
+        targetEngine = "sd";
+        targetPreset = "quality";
+        promptArg = promptArg.replace(/^(?:quality|hq|hd)\s+/i, "").trim();
+      } else if (/^(?:stylized|fantasy)\s+/i.test(promptArg)) {
+        targetEngine = "sd";
+        targetPreset = "stylized";
+        promptArg = promptArg.replace(/^(?:stylized|fantasy)\s+/i, "").trim();
       } else if (/^(?:google|banana|imagen)\s+/i.test(promptArg)) {
         targetEngine = "google";
         promptArg = promptArg.replace(/^(?:google|banana|imagen)\s+/i, "").trim();
@@ -1185,31 +1446,75 @@ export function createDiscordBot() {
       }
 
       if (!promptArg) {
-        await message.reply("⚠️ Please provide a prompt after the engine prefix. (e.g. `!image sd Cyberpunk city with glowing neon towers`)");
+        await message.reply("⚠️ Please provide a prompt after the engine prefix. (e.g. `!image sd Cyberpunk city | lora=add-detail-xl:0.7`)");
         return;
       }
 
-      const waitText = targetEngine === "sd"
-        ? "*Synthesizing with Stable Diffusion LCM (local hardware)... ⚡🎨*"
-        : targetEngine === "google"
-          ? "*Synthesizing with Google Nano Banana... 🍌✨*"
-          : "*Synthesizing visual (Auto-Routing: Google ➔ SD Fallback)... 🎨✨*";
+      const parsedInline = promptArg.includes("|") ? imageGenerator.parseDirectiveParams(promptArg) : null;
+      const finalPrompt = parsedInline ? parsedInline.prompt : promptArg;
+      const effEngine = parsedInline && parsedInline.engine !== "auto" && targetEngine === "auto" ? parsedInline.engine : targetEngine;
+      const effPreset = targetPreset || parsedInline?.preset;
+      const effProgressive = targetProgressive || Boolean(parsedInline?.progressive);
+      if (effProgressive && effEngine === "auto") targetEngine = "sd";
+
+      // Check attached image (or replied message's attachment for !image remix)
+      let initImageBuf = null;
+      const isImgAttachment = (a) => Boolean(a?.url && (a.contentType?.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(a.name || "")));
+      let srcAttachment = message.attachments?.find(isImgAttachment);
+      if (!srcAttachment && (isRemix || message.reference) && typeof message.fetchReference === "function") {
+        const refMsg = await message.fetchReference().catch(() => null);
+        srcAttachment = refMsg?.attachments?.find(isImgAttachment);
+      }
+      if (srcAttachment) {
+        initImageBuf = await imageGenerator.fetchInitImageBuffer(srcAttachment.url);
+      }
+
+      const effTargetEngine = parsedInline?.lora || initImageBuf || effProgressive ? (effEngine === "auto" ? "sd" : effEngine) : effEngine;
+      const waitText = effProgressive
+        ? `*⚡ Progressive 2-Stage Synthesis: Stage 1 ~4s SDXS preview ➔ Stage 2 XL refine...*`
+        : effTargetEngine === "sd"
+          ? `*Synthesizing with Haven Stable Diffusion [${effPreset || "balanced"}]${initImageBuf ? " (Img2Img Remix)" : ""}... ⚡🎨*`
+          : effTargetEngine === "google"
+            ? "*Synthesizing with Google Nano Banana... 🍌✨*"
+            : "*Synthesizing visual (Auto-Routing: Google ➔ Haven SD Fallback)... 🎨✨*";
 
       const waitMsg = await message.reply(waitText);
+      const reportProgress = imageGenerator.createThrottledProgressReporter(
+        (txt) => waitMsg.edit(txt),
+        { label: effProgressive ? "Haven SD Progressive" : `Haven SD [${effPreset || "balanced"}]` }
+      );
+
       try {
-        const genResult = await imageGenerator.generateImage(promptArg, { engine: targetEngine, style: "cyberpunk" });
-        let engineBadge = genResult.engine === "sd"
-          ? "Stable Diffusion [DreamShaper8 LCM] ⚡"
-          : genResult.engine === "google"
-            ? "Google Nano Banana 🍌"
-            : "Visual Card Synthesizer 🎨";
+        const genResult = await imageGenerator.generateImage(finalPrompt, {
+          engine: effTargetEngine,
+          preset: effPreset,
+          model: parsedInline?.model,
+          style: parsedInline?.style || "concept-art",
+          width: parsedInline?.width,
+          height: parsedInline?.height,
+          steps: parsedInline?.steps,
+          cfgScale: parsedInline?.cfgScale,
+          samplingMethod: parsedInline?.samplingMethod,
+          scheduler: parsedInline?.scheduler,
+          seed: parsedInline?.seed,
+          negativePrompt: parsedInline?.negativePrompt,
+          lora: parsedInline?.lora,
+          loraWeight: parsedInline?.loraWeight,
+          strength: parsedInline?.strength ?? (initImageBuf ? 0.65 : undefined),
+          initImage: initImageBuf || parsedInline?.initImage,
+          progressive: effProgressive,
+          onProgress: effTargetEngine === "sd" || effProgressive ? reportProgress : undefined,
+          onPreview: effProgressive ? async (draft) => {
+            await waitMsg.edit({
+              content: `⚡ **Stage 1 Draft Ready** (${((draft.elapsedMs || 0) / 1000).toFixed(1)}s) — refining Stage 2 (${effPreset || "balanced"})...\n> Prompt: *"${finalPrompt}"*`,
+              files: [draft.imagePath]
+            }).catch(() => {});
+          } : undefined
+        });
 
-        if (genResult.routedFrom) {
-          engineBadge += ` *(Auto-routed from ${genResult.routedFrom} due to safety/policy block)*`;
-        }
-
+        const engineBadge = imageGenerator.formatEngineBadge(genResult);
         await waitMsg.edit({
-          content: `🎨 **Visual Synthesized**: \`${genResult.filename}\`\n> Engine: **${engineBadge}**\n> Prompt: *"${promptArg}"*`,
+          content: `🎨 **Visual Synthesized**: \`${genResult.filename}\`\n> Engine: **${engineBadge}**\n> Prompt: *"${finalPrompt}"*`,
           files: [genResult.imagePath]
         });
       } catch (err) {
@@ -1237,9 +1542,15 @@ export function createDiscordBot() {
       let cleanPromptText = cleanText;
       if (!cleanPromptText.trim()) {
         if (inboundMediaRecords.length > 0) {
-          cleanPromptText = inboundMediaRecords.some(m => m.kind === "gif")
-            ? "React to and analyze this GIF."
-            : "Inspect and describe this attached image.";
+          if (inboundMediaRecords.some(m => m.kind === "audio")) {
+            cleanPromptText = "Listen to and respond to this attached audio or voice message.";
+          } else if (inboundMediaRecords.some(m => m.kind === "video")) {
+            cleanPromptText = "Inspect and respond to this attached video.";
+          } else if (inboundMediaRecords.some(m => m.kind === "gif")) {
+            cleanPromptText = "React to and analyze this GIF.";
+          } else {
+            cleanPromptText = "Inspect and describe this attached image.";
+          }
         } else if (isMentioned || isReplyToBot || hasNicknamePrefix) {
           cleanPromptText = "Hello!";
         } else {
@@ -1315,6 +1626,12 @@ export function createDiscordBot() {
           }
         }
 
+        // Auto-resolve shared YouTube URLs in chat so Ash receives title, channel, and free/paid metadata
+        const ytLinkContext = await getEnrichedYouTubeLinkContext(cleanPromptText);
+        if (ytLinkContext) {
+          promptToSend = `${ytLinkContext}\n\n${promptToSend}`;
+        }
+
         let typingInterval = null;
         try {
           await targetChannel.sendTyping().catch(() => {});
@@ -1325,6 +1642,12 @@ export function createDiscordBot() {
           let lastPresenceTime = 0;
           const turnOptions = {
             channelId: message.channelId,
+            replyChannelId: targetChannel.id,
+            channelName: targetChannel.name || message.channel?.name || null,
+            guildName: message.guild?.name || null,
+            isDM,
+            isDirectDM,
+            isGroupDM,
             isThread,
             threadId: targetChannel.id,
             isAdmin: authorContext.isAdmin,
@@ -1426,9 +1749,26 @@ export function createDiscordBot() {
                 const genRes = await imageGenerator.generateImage(d.prompt, {
                   style: d.style,
                   engine: d.engine,
+                  preset: d.preset,
+                  model: d.model,
                   width: d.width,
                   height: d.height,
-                  negativePrompt: d.negativePrompt
+                  steps: d.steps,
+                  cfgScale: d.cfgScale,
+                  samplingMethod: d.samplingMethod,
+                  scheduler: d.scheduler,
+                  seed: d.seed,
+                  negativePrompt: d.negativePrompt,
+                  lora: d.lora,
+                  loraWeight: d.loraWeight,
+                  strength: d.strength,
+                  progressive: d.progressive,
+                  initImage: d.initImage,
+                  aspectRatio: d.aspectRatio,
+                  enhance: d.enhance,
+                  upscale: d.upscale,
+                  nb: d.nb,
+                  sessionId: d.sessionId
                 });
                 if (genRes?.imagePath && !generatedImageFiles.includes(genRes.imagePath)) {
                   generatedImageFiles.push(genRes.imagePath);
@@ -1484,14 +1824,6 @@ export function createDiscordBot() {
           // Custom Emojis Resolution (:name: -> <:name:id> or <a:name:id>)
           const finalContent = reactionEngine.resolveCustomEmojis(textWithoutStickers, message.guild);
 
-          // Apply parsed or autonomous reactions to the user's message
-          for (const rx of reactions) {
-            await reactionEngine.reactToMessage(message, rx);
-          }
-          if (reactions.length === 0) {
-            await reactionEngine.autoReact(message, cleanText);
-          }
-
           if (config.enableHmb) {
             hmb.pushTurn("assistant", client.user.username, finalContent);
           }
@@ -1518,13 +1850,13 @@ export function createDiscordBot() {
                 files: hasMultipleChunks ? [] : allFilesToAttach,
                 components: hasMultipleChunks ? [] : interactiveComponents
               });
-              await replyMessage.react("🎨").catch(() => {});
+              replyMessage.react("🎨").catch(() => {});
             } else {
               await replyMessage.edit({
                 content: firstContent,
                 components: hasMultipleChunks ? [] : interactiveComponents
               });
-              await replyMessage.react("✨").catch(() => {});
+              replyMessage.react("✨").catch(() => {});
             }
 
             for (let i = 1; i < chunks.length; i++) {
@@ -1558,6 +1890,16 @@ export function createDiscordBot() {
               }
             }
           }
+
+          // Apply parsed or autonomous reactions non-blockingly AFTER reply delivery
+          (async () => {
+            for (const rx of reactions) {
+              await reactionEngine.reactToMessage(message, rx);
+            }
+            if (reactions.length === 0) {
+              await reactionEngine.autoReact(message, cleanText);
+            }
+          })().catch(() => {});
         } else {
           await replyMessage.edit({
             content: "✅ **Done!** Task completed successfully.",

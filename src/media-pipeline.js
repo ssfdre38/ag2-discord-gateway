@@ -70,10 +70,13 @@ export class MediaPipeline {
       for (const att of message.attachments.values()) {
         const contentType = (att.contentType || "").toLowerCase();
         const ext = path.extname(att.name || "").toLowerCase();
+        const isAudioExt = [".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".aac", ".wma"].includes(ext);
 
         let kind = "image";
         if (contentType.includes("gif") || ext === ".gif") {
           kind = "gif";
+        } else if (contentType.startsWith("audio/") || isAudioExt) {
+          kind = "audio";
         } else if (contentType.startsWith("video/") || [".mp4", ".webm", ".mov"].includes(ext)) {
           kind = "video";
         } else if (contentType.startsWith("image/") || [".png", ".jpg", ".jpeg", ".webp", ".bmp"].includes(ext)) {
@@ -87,7 +90,8 @@ export class MediaPipeline {
           contentType: att.contentType,
           size: att.size,
           width: att.width,
-          height: att.height
+          height: att.height,
+          durationSecs: att.duration ?? att.durationSecs ?? null
         });
       }
     }
@@ -150,12 +154,13 @@ export class MediaPipeline {
             name: "tenor_gif"
           });
         }
-      } else if (/\.(png|jpg|jpeg|gif|webp|mp4|webm)(\?[^\s]*)?$/i.test(rawUrl)) {
+      } else if (/\.(png|jpg|jpeg|gif|webp|mp4|webm|mp3|wav|ogg|opus|m4a|flac|aac)(\?[^\s]*)?$/i.test(rawUrl)) {
         if (!items.some(it => it.url === rawUrl)) {
           const isGif = lower.includes(".gif");
           const isVideo = lower.includes(".mp4") || lower.includes(".webm");
+          const isAudio = /\.(mp3|wav|ogg|opus|m4a|flac|aac)(\?|$)/i.test(lower);
           items.push({
-            kind: isGif ? "gif" : (isVideo ? "video" : "image"),
+            kind: isGif ? "gif" : (isAudio ? "audio" : (isVideo ? "video" : "image")),
             url: rawUrl,
             name: `url_media_${Date.now()}`
           });
@@ -212,12 +217,18 @@ export class MediaPipeline {
       if (buffer.length === 0) return null;
 
       let ext = preferredExt;
-      const contentType = res.headers.get("content-type") || "";
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
       if (contentType.includes("gif")) ext = ".gif";
       else if (contentType.includes("jpeg") || contentType.includes("jpg")) ext = ".jpg";
       else if (contentType.includes("png")) ext = ".png";
       else if (contentType.includes("webp")) ext = ".webp";
-      else if (contentType.includes("mp4")) ext = ".mp4";
+      else if (contentType.includes("audio/mpeg") || contentType.includes("audio/mp3")) ext = ".mp3";
+      else if (contentType.includes("audio/wav") || contentType.includes("audio/x-wav") || contentType.includes("audio/wave")) ext = ".wav";
+      else if (contentType.includes("audio/ogg") || contentType.includes("audio/opus")) ext = ".ogg";
+      else if (contentType.includes("audio/flac")) ext = ".flac";
+      else if (contentType.includes("audio/aac")) ext = ".aac";
+      else if (contentType.includes("audio/mp4") || contentType.includes("audio/x-m4a") || contentType.includes("audio/m4a")) ext = ".m4a";
+      else if (contentType.includes("video/mp4") || contentType === "mp4") ext = ".mp4";
 
       const filename = `media_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`;
       const localPath = path.join(this.cacheDir, filename);
@@ -247,7 +258,19 @@ export class MediaPipeline {
         (err) => {
           if (!err && fs.existsSync(outputPath)) {
             resolve(outputPath);
-          } else {
+          } else if (m.kind === "audio") {
+        const metaParts = [`${(m.sizeBytes / 1024).toFixed(1)} KB`];
+        if (m.durationSecs != null && Number.isFinite(Number(m.durationSecs))) {
+          metaParts.push(`${Number(m.durationSecs).toFixed(1)}s`);
+        }
+        if (m.codec) metaParts.push(m.codec);
+        if (m.sampleRate) metaParts.push(`${m.sampleRate}Hz`);
+        block += `• 🎵 Audio: ${m.localPath} (${metaParts.join(", ")})\n`;
+        if (m.listenPath) {
+          block += `  → Listening Copy: ${m.listenPath}\n`;
+        }
+        block += `  → Note: Listen to \`${m.listenPath || m.localPath}\` directly using \`read_file\` to hear the vocals, music, or voice message.\n`;
+      } else {
             resolve(null);
           }
         }
@@ -273,7 +296,19 @@ export class MediaPipeline {
         (err) => {
           if (!err && fs.existsSync(outputPath)) {
             resolve(outputPath);
-          } else {
+          } else if (m.kind === "audio") {
+        const metaParts = [`${(m.sizeBytes / 1024).toFixed(1)} KB`];
+        if (m.durationSecs != null && Number.isFinite(Number(m.durationSecs))) {
+          metaParts.push(`${Number(m.durationSecs).toFixed(1)}s`);
+        }
+        if (m.codec) metaParts.push(m.codec);
+        if (m.sampleRate) metaParts.push(`${m.sampleRate}Hz`);
+        block += `• 🎵 Audio: ${m.localPath} (${metaParts.join(", ")})\n`;
+        if (m.listenPath) {
+          block += `  → Listening Copy: ${m.listenPath}\n`;
+        }
+        block += `  → Note: Listen to \`${m.listenPath || m.localPath}\` directly using \`read_file\` to hear the vocals, music, or voice message.\n`;
+      } else {
             resolve(null);
           }
         }
@@ -314,6 +349,67 @@ export class MediaPipeline {
   }
 
   /**
+   * Extract a compact 64kbps mono 24kHz MP3 listening track from any audio/video container.
+   * @param {string} inputPath
+   * @param {string} [suffix="_listen.mp3"]
+   * @returns {Promise<string|null>}
+   */
+  extractAudioProxy(inputPath, suffix = "_listen.mp3") {
+    const ext = path.extname(inputPath);
+    const outPath = path.join(path.dirname(inputPath), `${path.basename(inputPath, ext)}${suffix}`);
+    return new Promise((resolve) => {
+      execFile(
+        "ffmpeg",
+        ["-nostdin", "-y", "-v", "error", "-i", inputPath, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", outPath],
+        { timeout: 30000 },
+        (err) => resolve(!err && fs.existsSync(outPath) && fs.statSync(outPath).size > 0 ? outPath : null)
+      );
+    });
+  }
+
+  /**
+   * Probe audio stream metadata via ffprobe and create a lightweight mono MP3 listening proxy when needed.
+   * @param {string} inputPath
+   * @param {number} sizeBytes
+   * @returns {Promise<{durationSecs: number|null, sampleRate: number|null, channels: number|null, codec: string|null, listenPath: string|null}>}
+   */
+  async prepareAudioRecord(inputPath, sizeBytes) {
+    const ext = path.extname(inputPath).toLowerCase();
+    const meta = await new Promise((resolve) => {
+      execFile(
+        "ffprobe",
+        ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate,channels:format=duration", "-of", "json", inputPath],
+        { timeout: 10000 },
+        (err, stdout) => {
+          if (!err && stdout) {
+            try {
+              const parsed = JSON.parse(stdout);
+              const stream = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+              const rawDur = parsed.format?.duration ?? stream?.duration;
+              const dur = rawDur != null && Number.isFinite(Number(rawDur)) ? Number(rawDur) : null;
+              const sr = stream?.sample_rate ? Number(stream.sample_rate) : null;
+              const ch = stream?.channels ? Number(stream.channels) : null;
+              return resolve({
+                durationSecs: dur,
+                sampleRate: Number.isFinite(sr) ? sr : null,
+                channels: Number.isFinite(ch) ? ch : null,
+                codec: stream?.codec_name || null
+              });
+            } catch {}
+          }
+          resolve({ durationSecs: null, sampleRate: null, channels: null, codec: null });
+        }
+      );
+    });
+
+    // Convert large WAV/FLAC files or less-portable containers into a compact 64kbps mono MP3 for fast context reading
+    const needsProxy = sizeBytes > 6 * 1024 * 1024 || ![".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a"].includes(ext);
+    const listenPath = needsProxy ? await this.extractAudioProxy(inputPath, "_listen.mp3") : null;
+
+    return { ...meta, listenPath };
+  }
+
+  /**
    * Process all media in a message, downloading files, extracting keyframes, and running OCR.
    * @param {Object} message - Discord.js Message
    * @returns {Promise<Array<Object>>} Processed media records
@@ -341,7 +437,14 @@ export class MediaPipeline {
 
       if (!targetUrl) continue;
 
-      const preferredExt = item.kind === "gif" ? ".gif" : (item.kind === "video" ? ".mp4" : ".png");
+      const itemExt = path.extname((item.name || targetUrl.split("?")[0] || "")).toLowerCase();
+      const preferredExt = item.kind === "gif"
+        ? ".gif"
+        : item.kind === "video"
+          ? ".mp4"
+          : item.kind === "audio"
+            ? (itemExt || ".ogg")
+            : ".png";
       const localPath = await this.downloadMedia(targetUrl, preferredExt);
       if (!localPath || !fs.existsSync(localPath)) continue;
 
@@ -352,15 +455,25 @@ export class MediaPipeline {
         url: targetUrl,
         sizeBytes: fs.statSync(localPath).size
       };
+      if (item.durationSecs != null) record.durationSecs = item.durationSecs;
 
-      // Process GIFs and Videos with ffmpeg
+      // Process GIFs and Videos with ffmpeg (plus audio track extraction on real videos)
       if (item.kind === "gif" || item.kind === "video") {
-        const [frame, storyboard] = await Promise.all([
+        const [frame, storyboard, videoAudio] = await Promise.all([
           this.extractKeyframe(localPath),
-          this.extractStoryboard(localPath)
+          this.extractStoryboard(localPath),
+          item.kind === "video" ? this.extractAudioProxy(localPath, "_audio.mp3") : Promise.resolve(null)
         ]);
         if (frame) record.keyframePath = frame;
         if (storyboard) record.storyboardPath = storyboard;
+        if (videoAudio) record.audioPath = videoAudio;
+      } else if (item.kind === "audio") {
+        const audioMeta = await this.prepareAudioRecord(localPath, record.sizeBytes);
+        if (audioMeta.durationSecs != null) record.durationSecs = audioMeta.durationSecs;
+        if (audioMeta.sampleRate != null) record.sampleRate = audioMeta.sampleRate;
+        if (audioMeta.channels != null) record.channels = audioMeta.channels;
+        if (audioMeta.codec) record.codec = audioMeta.codec;
+        if (audioMeta.listenPath) record.listenPath = audioMeta.listenPath;
       }
 
       // OCR Text Detection on main image or extracted keyframe
@@ -403,7 +516,22 @@ export class MediaPipeline {
         if (m.keyframePath) {
           block += `  → Video Keyframe: ${m.keyframePath}\n`;
         }
-        block += `  → Note: View the keyframe with \`view_file\` to inspect the video scene.\n`;
+        if (m.audioPath) {
+          block += `  → Audio Track: ${m.audioPath}\n`;
+        }
+        block += `  → Note: View the keyframe with \`view_file\` to inspect the video scene${m.audioPath ? ", and read the extracted Audio Track with `read_file` to listen" : ""}.\n`;
+      } else if (m.kind === "audio") {
+        const metaParts = [`${(m.sizeBytes / 1024).toFixed(1)} KB`];
+        if (m.durationSecs != null && Number.isFinite(Number(m.durationSecs))) {
+          metaParts.push(`${Number(m.durationSecs).toFixed(1)}s`);
+        }
+        if (m.codec) metaParts.push(m.codec);
+        if (m.sampleRate) metaParts.push(`${m.sampleRate}Hz`);
+        block += `• 🎵 Audio: ${m.localPath} (${metaParts.join(", ")})\n`;
+        if (m.listenPath) {
+          block += `  → Listening Copy: ${m.listenPath}\n`;
+        }
+        block += `  → Note: Listen to \`${m.listenPath || m.localPath}\` directly using \`read_file\` to hear the vocals, music, or voice message.\n`;
       } else {
         block += `• 🖼️ Image: ${m.localPath} (${(m.sizeBytes / 1024).toFixed(1)} KB)\n`;
         if (m.ocrText) {

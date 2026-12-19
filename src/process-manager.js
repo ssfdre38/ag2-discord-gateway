@@ -110,6 +110,12 @@ export function triggerSelfRestart(options = {}) {
       const outLog = fs.openSync(path.join(logDir, "gateway.log"), "a");
       const errLog = fs.openSync(path.join(logDir, "gateway_error.log"), "a");
 
+      // Unlink PID lockfile so replacement process can acquire it immediately
+      const pidFile = path.join(logDir, "gateway.pid");
+      try {
+        if (fs.existsSync(pidFile)) fs.unlinkSync(pidFile);
+      } catch {}
+
       console.log(`[ProcessManager] Spawning detached replacement process: ${nodeBinary} ${spawnArgs.join(" ")}`);
 
       const child = spawn(nodeBinary, spawnArgs, {

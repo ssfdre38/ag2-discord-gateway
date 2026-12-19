@@ -1,8 +1,17 @@
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 
-dotenv.config();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const envPath = path.resolve(__dirname, "../.env");
+
+if (fs.existsSync(envPath)) {
+  dotenv.config({ path: envPath });
+} else {
+  dotenv.config();
+}
 
 function findAgyExecutable() {
   if (process.env.AG2_CLI_PATH && fs.existsSync(process.env.AG2_CLI_PATH)) {
@@ -52,7 +61,12 @@ export const config = {
   discordToken: process.env.DISCORD_TOKEN || "",
   conversationId: process.env.AG2_CONVERSATION_ID || "",
   agyPath: findAgyExecutable(),
-  enablePersistentDaemon: process.env.AG2_PERSISTENT_DAEMON !== "false",
+  enablePersistentDaemon: process.env.AG2_PERSISTENT_DAEMON === "true",
+  adminModel: process.env.AG2_ADMIN_MODEL || "gemini-pro-orchestrator",
+  collaboratorModel: process.env.AG2_COLLABORATOR_MODEL || "gemini-pro-orchestrator-argon",
+  communityModel: process.env.AG2_COMMUNITY_MODEL || "gemini-4-hydrogen-low",
+  goalModel: process.env.AG2_GOAL_MODEL || "",
+  defaultEffort: process.env.AG2_EFFORT || "",
   channelWorkspaces: parseChannelWorkspaces(process.env.CHANNEL_WORKSPACES || ""),
   defaultWorkspaceDir: process.env.DEFAULT_WORKSPACE_DIR || process.cwd(),
   requireMention: process.env.REQUIRE_MENTION !== "false",
@@ -77,7 +91,7 @@ export const config = {
   enableHttpApi: process.env.ENABLE_HTTP_API !== "false",
   httpPort: parseInt(process.env.HTTP_PORT || "18895", 10),
   httpHost: process.env.HTTP_HOST || "127.0.0.1",
-  ambientChannels: (process.env.AMBIENT_CHANNELS || process.env.ALLOWED_CHANNELS || "1476714141908599046")
+  ambientChannels: (process.env.AMBIENT_CHANNELS || "1476714141908599046")
     .split(",")
     .map(c => c.trim())
     .filter(Boolean),
@@ -99,7 +113,7 @@ export const config = {
 
   // Continuous Auto-Talk (chat naturally without requiring @mentions)
   autoTalkMode: process.env.AUTO_TALK_MODE === "true" || process.env.REQUIRE_MENTION === "false",
-  autoTalkChannels: (process.env.AUTO_TALK_CHANNELS || process.env.ALLOWED_CHANNELS || "")
+  autoTalkChannels: (process.env.AUTO_TALK_CHANNELS || "1476714141908599046")
     .split(",")
     .map(c => c.trim())
     .filter(Boolean),
@@ -133,20 +147,37 @@ export const config = {
   // maxWallClockTimeoutMs: Maximum wall-clock ceiling per turn. Default 3600000ms (60m).
   maxWallClockTimeoutMs: parseInt(process.env.MAX_WALL_CLOCK_TIMEOUT_MS || "3600000", 10),
 
-  // Image Generation & Autonomous Routing (Google Nano Banana <-> Stable Diffusion CPP)
+  // Image Generation & Autonomous Routing (Google Nano Banana <-> Haven Stable Diffusion CPP)
   imageGenEngine: process.env.IMAGE_GEN_ENGINE || "auto",
   sdCliPath: process.env.SD_CLI_PATH || "C:\\Users\\admin\\stable-diffusion-cpp\\sd-cli.exe",
-  sdModelPath: process.env.SD_MODEL_PATH || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\DreamShaper8_LCM_q8_0.gguf",
-  sdTaesdPath: process.env.SD_TAESD_PATH || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\taesd.safetensors",
+  sdServerPath: process.env.SD_SERVER_PATH || "C:\\Users\\admin\\stable-diffusion-cpp\\sd-server.exe",
+  sdModelPath: process.env.SD_MODEL_PATH || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\checkpoints\\realvisxl-v5.0-lightning-Q4_K_S.gguf",
+  sdVaePath: process.env.SD_VAE_PATH || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\vae\\sdxl_vae-fp16-fix.safetensors",
+  sdTaesdPath: process.env.SD_TAESD_PATH || "",
+  sdModelsDir: process.env.SD_MODELS_DIR || "C:\\Users\\admin\\stable-diffusion-cpp\\models",
+  sdLoraDir: process.env.SD_LORA_DIR || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\lora-models",
+  sdUpscalersDir: process.env.SD_UPSCALERS_DIR || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\upscalers",
+  sdEmbeddingsDir: process.env.SD_EMBEDDINGS_DIR || "C:\\Users\\admin\\stable-diffusion-cpp\\models\\embeddings",
+  sdPreset: process.env.SD_PRESET || "balanced",
   sdSteps: parseInt(process.env.SD_STEPS || "4", 10),
-  sdCfgScale: parseFloat(process.env.SD_CFG_SCALE || "1.5"),
-  sdSamplingMethod: process.env.SD_SAMPLING_METHOD || "lcm",
+  sdCfgScale: parseFloat(process.env.SD_CFG_SCALE || "1.0"),
+  sdSamplingMethod: process.env.SD_SAMPLING_METHOD || "euler",
+  sdScheduler: process.env.SD_SCHEDULER || "sgm_uniform",
   sdWidth: parseInt(process.env.SD_WIDTH || "512", 10),
   sdHeight: parseInt(process.env.SD_HEIGHT || "512", 10),
+  sdThreads: parseInt(process.env.SD_THREADS || "12", 10),
+  sdTimeoutMs: parseInt(process.env.SD_TIMEOUT_MS || "300000", 10),
   sdServerUrl: process.env.SD_SERVER_URL || "http://127.0.0.1:1234",
+  sdServerAutoStart: process.env.SD_SERVER_AUTO_START !== "false",
   googleImageEndpoint: process.env.IMAGE_GEN_ENDPOINT || process.env.GOOGLE_IMAGE_ENDPOINT || null,
   geminiApiKey: process.env.GEMINI_API_KEY || null,
   googleImageModel: process.env.GOOGLE_IMAGE_MODEL || "imagen-3.0-generate-002",
+
+  // YouTube Data & Discovery API (Keyless Innertube + optional YouTube Data API v3)
+  enableYouTube: process.env.ENABLE_YOUTUBE !== "false",
+  youtubeApiKey: process.env.YOUTUBE_API_KEY || null,
+  youtubeRegion: process.env.YOUTUBE_REGION || "US",
+  youtubeLanguage: process.env.YOUTUBE_LANGUAGE || "en",
 
   // Security & Hardening
   rateLimitCooldownMs: parseInt(process.env.RATE_LIMIT_COOLDOWN_MS || "5000", 10),
@@ -155,5 +186,10 @@ export const config = {
     .split(",")
     .map(p => p.trim())
     .filter(Boolean),
-  enablePromptInjectionGuard: process.env.ENABLE_PROMPT_INJECTION_GUARD !== "false"
+  enablePromptInjectionGuard: process.env.ENABLE_PROMPT_INJECTION_GUARD !== "false",
+
+  // Discord Server Administration (Strictly locked to ADMIN_USERS)
+  enableDiscordAdmin: process.env.ENABLE_DISCORD_ADMIN !== "false",
+  enableGuildMembersIntent: process.env.ENABLE_GUILD_MEMBERS_INTENT === "true",
+  discordAdminAuditPath: process.env.DISCORD_ADMIN_AUDIT_PATH || path.join(process.cwd(), "data", "discord_admin_audit.jsonl")
 };
