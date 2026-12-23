@@ -156,10 +156,20 @@ export class VoiceManager extends EventEmitter {
   constructor(options = {}) {
     super();
     this.speechBinPath = options.speechBinPath || config.speechBinPath || "C:\\Users\\admin\\source\\gemini-super-system\\tools\\speech_helper.exe";
+    this.havenVoiceUrl = options.havenVoiceUrl || config.havenVoiceUrl || "http://127.0.0.1:11440";
+    this.havenVoiceModel = options.havenVoiceModel || config.havenVoiceModel || "auto";
+    this.havenVoiceName = options.havenVoiceName || config.havenVoiceName || "Harper";
+    this.havenVoiceBinPath = options.havenVoiceBinPath || config.havenVoiceBinPath || "C:\\Users\\admin\\HavenSuite\\bin\\haven-voice-server.exe";
+    this.havenVoiceApiKey = options.havenVoiceApiKey ?? config.havenVoiceApiKey ?? "";
+    this.enableHavenVoice = options.enableHavenVoice ?? (config.enableHavenVoice !== false);
+    this.autoStartHavenVoice = options.autoStartHavenVoice ?? (config.autoStartHavenVoice !== false);
+    this.havenVoiceStartCooldownMs = options.havenVoiceStartCooldownMs ?? 10000;
+    this.havenVoiceStartTimeoutMs = options.havenVoiceStartTimeoutMs ?? 15000;
+    this.havenVoiceLogDir = options.havenVoiceLogDir || path.resolve(process.cwd(), "data");
     this.ollamaVoiceUrl = options.ollamaVoiceUrl || config.ollamaVoiceUrl || "http://127.0.0.1:11435";
     this.ollamaVoiceModel = options.ollamaVoiceModel || config.ollamaVoiceModel || "phonon:ash";
     this.ollamaVoiceName = options.ollamaVoiceName || config.ollamaVoiceName || "Harper";
-    this.enableOllamaVoice = options.enableOllamaVoice !== false && config.enableOllamaVoice !== false;
+    this.enableOllamaVoice = options.enableOllamaVoice ?? (config.enableOllamaVoice !== false);
     this.enableVoiceFallback = options.enableVoiceFallback ?? config.enableVoiceFallback ?? false;
     this.voiceSentenceChunking = options.voiceSentenceChunking ?? config.voiceSentenceChunking ?? true;
     this.voiceBargeIn = options.voiceBargeIn ?? config.voiceBargeIn ?? true;
@@ -188,9 +198,16 @@ export class VoiceManager extends EventEmitter {
 
     this.ensureTempDir();
     this._isPrewarmed = false;
+    this._isHavenPrewarmed = false;
     this._isEnsuringOllama = false;
+    this._ensureHavenPromise = null;
+    this._lastHavenStartAttempt = 0;
 
-    if (this.enableOllamaVoice) {
+    if (this.enableHavenVoice) {
+      if (this.autoStartHavenVoice) {
+        this.ensureHavenVoiceRunning().catch(() => {});
+      }
+    } else if (this.enableOllamaVoice) {
       this.ensureOllamaVoiceRunning().catch(() => {});
     }
   }
@@ -277,7 +294,10 @@ export class VoiceManager extends EventEmitter {
       listening: this.isVoiceListenEnabled(guildId),
       silenceDurationMs: this.voiceSilenceDurationMs,
       noiseGateRms: this.voiceNoiseGateRms,
-      minDurationMs: this.voiceMinDurationMs
+      minDurationMs: this.voiceMinDurationMs,
+      voiceBackend: this.enableHavenVoice ? "haven-voice" : (this.enableOllamaVoice ? "ollama" : "speech_helper"),
+      voiceUrl: this.enableHavenVoice ? this.havenVoiceUrl : this.ollamaVoiceUrl,
+      havenVoiceAutoStart: this.autoStartHavenVoice
     };
   }
 
@@ -654,6 +674,216 @@ export class VoiceManager extends EventEmitter {
   }
 
   /**
+   * Resolves the haven-voice-server binary path from config or known HavenSuite locations.
+   * @returns {string|null}
+   */
+  resolveHavenVoiceBinPath() {
+    const candidates = [
+      this.havenVoiceBinPath,
+      "C:\\Users\\admin\\HavenSuite\\bin\\haven-voice-server.exe",
+      "C:\\Users\\admin\\source\\haven-voice-cpp\\build\\haven-voice-server.exe"
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  /**
+   * Returns true if hostname refers to the local loopback interface.
+   * @private
+   */
+  _isLoopbackHost(hostname) {
+    const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  }
+
+  /**
+   * Returns true if an error looks like a downed/unreachable local speech server.
+   * @private
+   */
+  _isVoiceConnectionError(err) {
+    if (!err) return false;
+    const code = String(err.code || "");
+    const msg = String(err.message || "");
+    return (
+      code === "ECONNREFUSED" ||
+      code === "ECONNRESET" ||
+      code === "EPIPE" ||
+      code === "ETIMEDOUT" ||
+      /ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT|socket hang up|timed out/i.test(msg)
+    );
+  }
+
+  /**
+   * Health check for bare-metal haven-voice-cpp HTTP server (/health).
+   * @returns {Promise<boolean>}
+   */
+  async checkHavenVoiceHealth() {
+    return new Promise((resolve) => {
+      try {
+        const url = new URL("/health", this.havenVoiceUrl);
+        const req = http.request(
+          {
+            hostname: url.hostname,
+            port: url.port || 11440,
+            path: url.pathname,
+            method: "GET",
+            timeout: 2000
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => {
+              if (res.statusCode !== 200) return resolve(false);
+              try {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                resolve(parsed && parsed.ok !== false && parsed.model_loaded !== false);
+              } catch {
+                resolve(false);
+              }
+            });
+          }
+        );
+        req.on("error", () => resolve(false));
+        req.on("timeout", () => {
+          req.destroy();
+          resolve(false);
+        });
+        req.end();
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  /**
+   * Pre-warms haven-voice-cpp Phonon/Harper KV cache with a short synthesis request.
+   */
+  async prewarmHavenVoice() {
+    if (this._isHavenPrewarmed) return;
+    this._isHavenPrewarmed = true;
+    const warmupWav = path.join(this.tempAudioDir, "haven_warmup.wav");
+    try {
+      await this.synthesizeWithHavenVoice("Ready.", warmupWav, { timeout: 30000 });
+      console.log(`[VoiceManager] haven-voice-cpp (${this.havenVoiceModel} / ${this.havenVoiceName}) pre-warmed on ${this.havenVoiceUrl}.`);
+    } catch (err) {
+      this._isHavenPrewarmed = false;
+      console.warn(`[VoiceManager] haven-voice-cpp pre-warm notice: ${err.message}`);
+    } finally {
+      try {
+        if (fs.existsSync(warmupWav)) fs.unlinkSync(warmupWav);
+      } catch {}
+    }
+  }
+
+  /**
+   * Ensures haven-voice-cpp is running on havenVoiceUrl. Uses single-flight locking
+   * and a spawn cooldown so concurrent speech requests never double-launch the server.
+   * @param {{ force?: boolean, prewarm?: boolean }} [opts]
+   * @returns {Promise<boolean>}
+   */
+  async ensureHavenVoiceRunning(opts = {}) {
+    if (!this.enableHavenVoice) return false;
+    if (this._ensureHavenPromise) return this._ensureHavenPromise;
+
+    this._ensureHavenPromise = (async () => {
+      try {
+        if (await this.checkHavenVoiceHealth()) {
+          if (opts.prewarm !== false) {
+            this.prewarmHavenVoice().catch(() => {});
+          }
+          return true;
+        }
+
+        if (!this.autoStartHavenVoice) return false;
+
+        let url;
+        try {
+          url = new URL(this.havenVoiceUrl);
+        } catch {
+          console.warn(`[VoiceManager] Invalid havenVoiceUrl: ${this.havenVoiceUrl}`);
+          return false;
+        }
+
+        if (!this._isLoopbackHost(url.hostname)) {
+          console.warn(`[VoiceManager] haven-voice-cpp unreachable on non-loopback host ${url.hostname}; skipping local auto-start.`);
+          return false;
+        }
+
+        const now = Date.now();
+        if (!opts.force && this._lastHavenStartAttempt && now - this._lastHavenStartAttempt < this.havenVoiceStartCooldownMs) {
+          return false;
+        }
+        this._lastHavenStartAttempt = now;
+
+        const binPath = this.resolveHavenVoiceBinPath();
+        if (!binPath) {
+          console.warn(`[VoiceManager] Cannot auto-start haven-voice-cpp: executable not found (checked ${this.havenVoiceBinPath}).`);
+          return false;
+        }
+
+        const port = String(url.port || 11440);
+        const host = url.hostname === "localhost" ? "127.0.0.1" : url.hostname;
+        console.log(`[VoiceManager] haven-voice-cpp not detected on ${this.havenVoiceUrl}. Launching ${binPath}...`);
+
+        let outFd = "ignore";
+        let errFd = "ignore";
+        try {
+          if (!fs.existsSync(this.havenVoiceLogDir)) {
+            fs.mkdirSync(this.havenVoiceLogDir, { recursive: true });
+          }
+          outFd = fs.openSync(path.join(this.havenVoiceLogDir, "haven_voice.log"), "a");
+          errFd = fs.openSync(path.join(this.havenVoiceLogDir, "haven_voice_error.log"), "a");
+        } catch {}
+
+        let child;
+        try {
+          const isJsEntry = /\.(m?js|cjs)$/i.test(binPath);
+          const spawnCmd = isJsEntry ? process.execPath : binPath;
+          const spawnArgs = isJsEntry
+            ? [binPath, "--host", host, "--port", port]
+            : ["--host", host, "--port", port];
+
+          child = spawn(spawnCmd, spawnArgs, {
+            cwd: path.dirname(binPath),
+            detached: true,
+            stdio: ["ignore", outFd, errFd],
+            windowsHide: true
+          });
+          child.unref();
+        } finally {
+          if (typeof outFd === "number") { try { fs.closeSync(outFd); } catch {} }
+          if (typeof errFd === "number") { try { fs.closeSync(errFd); } catch {} }
+        }
+
+        const deadline = Date.now() + this.havenVoiceStartTimeoutMs;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 500));
+          if (await this.checkHavenVoiceHealth()) {
+            console.log(`[VoiceManager] haven-voice-cpp online on ${this.havenVoiceUrl} (PID: ${child?.pid || "?"}).`);
+            this._isHavenPrewarmed = false;
+            if (opts.prewarm !== false) {
+              this.prewarmHavenVoice().catch(() => {});
+            }
+            return true;
+          }
+        }
+
+        console.warn(`[VoiceManager] Timed out waiting for haven-voice-cpp on ${this.havenVoiceUrl}.`);
+        return false;
+      } catch (err) {
+        console.warn(`[VoiceManager] Failed to launch haven-voice-cpp: ${err.message}`);
+        return false;
+      } finally {
+        this._ensureHavenPromise = null;
+      }
+    })();
+
+    return this._ensureHavenPromise;
+  }
+
+  /**
    * Health check to test if Ollama speech server is listening and healthy on ollamaVoiceUrl.
    * @returns {Promise<boolean>}
    */
@@ -764,19 +994,52 @@ export class VoiceManager extends EventEmitter {
   }
 
   /**
-   * Synthesizes speech using local Ollama MLX speech runner (e.g. phonon:en / Kokoro)
-   * with seamless fallback to speech_helper.exe.
+   * Synthesizes speech using bare-metal haven-voice-cpp (Phonon/Kokoro-82M/Piper, :11440),
+   * with automatic single-retry self-heal if haven-voice-cpp is down, then optional
+   * Ollama MLX and legacy speech_helper.exe fallbacks.
    * @param {string} text - Text to synthesize
    * @param {string} targetWav - Output file path
    * @param {object} options - Voice options
    * @returns {Promise<string>} Path to synthesized WAV file
    */
   async synthesizeWav(text, targetWav, options = {}) {
-    const voice = options.voice || "default";
     const rate = options.rate ?? 1;
     const volume = options.volume ?? 100;
 
-    // 1. Sovereign local Ollama MLX Speech Runner (sub-50ms TTFA, 24kHz neural speech)
+    // 1. Primary: Bare-metal ISO C++20 haven-voice-cpp (:11440 — zero MLX, >5x real-time)
+    if (this.enableHavenVoice) {
+      try {
+        const havenWav = await this.synthesizeWithHavenVoice(text, targetWav, options);
+        if (havenWav && fs.existsSync(havenWav) && fs.statSync(havenWav).size > 1000) {
+          return havenWav;
+        }
+      } catch (havenErr) {
+        if (this.autoStartHavenVoice && this._isVoiceConnectionError(havenErr)) {
+          console.warn(`[VoiceManager] haven-voice-cpp unreachable (${havenErr.message}). Attempting auto-start & retry...`);
+          const started = await this.ensureHavenVoiceRunning({ force: true, prewarm: false });
+          if (started) {
+            try {
+              const retryWav = await this.synthesizeWithHavenVoice(text, targetWav, options);
+              if (retryWav && fs.existsSync(retryWav) && fs.statSync(retryWav).size > 1000) {
+                return retryWav;
+              }
+            } catch (retryErr) {
+              console.warn(`[VoiceManager] haven-voice-cpp retry error: ${retryErr.message}`);
+              if (!this.enableOllamaVoice && !this.enableVoiceFallback) throw retryErr;
+            }
+          } else if (!this.enableOllamaVoice && !this.enableVoiceFallback) {
+            throw havenErr;
+          }
+        } else {
+          console.warn(`[VoiceManager] haven-voice-cpp error: ${havenErr.message}`);
+          if (!this.enableOllamaVoice && !this.enableVoiceFallback) {
+            throw havenErr;
+          }
+        }
+      }
+    }
+
+    // 2. Secondary fallback: legacy local Ollama MLX speech runner (:11435)
     if (this.enableOllamaVoice) {
       try {
         const ollamaWav = await this.synthesizeWithOllama(text, targetWav, options);
@@ -792,7 +1055,7 @@ export class VoiceManager extends EventEmitter {
       }
     }
 
-    // 2. Fallback: speech_helper.exe (only when explicitly enabled)
+    // 3. Fallback: speech_helper.exe (only when explicitly enabled)
     if (!this.enableVoiceFallback) {
       throw new Error("Neural speech synthesis failed and fallback to legacy TTS is disabled.");
     }
@@ -810,6 +1073,66 @@ export class VoiceManager extends EventEmitter {
           resolve(targetWav);
         }
       );
+    });
+  }
+
+  /**
+   * Generates speech audio via haven-voice-cpp OpenAI-compatible POST /v1/audio/speech.
+   */
+  async synthesizeWithHavenVoice(text, targetWav, options = {}) {
+    return new Promise((resolve, reject) => {
+      const url = new URL("/v1/audio/speech", this.havenVoiceUrl);
+      const bodyObj = {
+        model: options.model || this.havenVoiceModel || "auto",
+        input: text,
+        voice: options.voice || this.havenVoiceName || "Harper",
+        response_format: "wav"
+      };
+      if (typeof options.speed === "number" && Number.isFinite(options.speed)) {
+        bodyObj.speed = options.speed;
+      }
+      const payload = JSON.stringify(bodyObj);
+      const headers = {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload)
+      };
+      if (this.havenVoiceApiKey) {
+        headers.Authorization = `Bearer ${this.havenVoiceApiKey}`;
+      }
+
+      const req = http.request(
+        {
+          hostname: url.hostname,
+          port: url.port || 11440,
+          path: url.pathname,
+          method: "POST",
+          headers,
+          timeout: options.timeout || 60000
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            const buffer = Buffer.concat(chunks);
+            if (res.statusCode !== 200) {
+              return reject(new Error(`haven-voice-cpp HTTP status ${res.statusCode}: ${buffer.toString("utf8").slice(0, 200)}`));
+            }
+            if (buffer.length < 44 || buffer.subarray(0, 4).toString("ascii") !== "RIFF") {
+              return reject(new Error("haven-voice-cpp returned invalid WAV payload"));
+            }
+            fs.writeFileSync(targetWav, buffer);
+            resolve(targetWav);
+          });
+        }
+      );
+
+      req.on("error", (e) => reject(e));
+      req.on("timeout", () => {
+        req.destroy();
+        reject(new Error("haven-voice-cpp speech request timed out"));
+      });
+      req.write(payload);
+      req.end();
     });
   }
 
@@ -900,7 +1223,7 @@ export class VoiceManager extends EventEmitter {
       return;
     }
 
-    const voice = item.options.voice || this.ollamaVoiceName || "Harper";
+    const voice = item.options.voice || (this.enableHavenVoice ? this.havenVoiceName : this.ollamaVoiceName) || "Harper";
     const rate = item.options.rate ?? 1;
     const volume = item.options.volume ?? 100;
     const tempWav = path.join(this.tempAudioDir, `voice_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
@@ -1000,7 +1323,10 @@ export class VoiceManager extends EventEmitter {
       listening: this.isVoiceListenEnabled(guildId),
       silenceDurationMs: this.voiceSilenceDurationMs,
       noiseGateRms: this.voiceNoiseGateRms,
-      minDurationMs: this.voiceMinDurationMs
+      minDurationMs: this.voiceMinDurationMs,
+      voiceBackend: this.enableHavenVoice ? "haven-voice" : (this.enableOllamaVoice ? "ollama" : "speech_helper"),
+      voiceUrl: this.enableHavenVoice ? this.havenVoiceUrl : this.ollamaVoiceUrl,
+      havenVoiceAutoStart: this.autoStartHavenVoice
     };
   }
 }

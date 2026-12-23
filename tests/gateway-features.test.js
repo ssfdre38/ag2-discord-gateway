@@ -13,6 +13,7 @@ process.env.NODE_ENV = "test";
 import assert from "assert";
 import fs from "fs";
 import http from "http";
+import os from "os";
 import path from "path";
 import { execFile } from "child_process";
 import { ReactionEngine } from "../src/reaction-engine.js";
@@ -288,7 +289,9 @@ async function run() {
   // ─── 3. VOICE MANAGER & COMPANION TESTS ────────────────────────────────
   it("VoiceManager instantiates cleanly and provides status inspection", () => {
     const vm = new VoiceManager({
-      tempAudioDir: "./data/test_voice_cache"
+      tempAudioDir: "./data/test_voice_cache",
+      autoStartHavenVoice: false,
+      enableOllamaVoice: false
     });
 
     assert.ok(vm.ensureTempDir);
@@ -924,7 +927,10 @@ async function run() {
 
   // ─── 7. VOICE EAR / SPEECH RECOGNITION TESTS ───────────────────────────
   await itAsync("VoiceManager transcribeWav recognizes speech from audio file", async () => {
-    const vm = new VoiceManager();
+    const vm = new VoiceManager({
+      autoStartHavenVoice: false,
+      enableOllamaVoice: false
+    });
     const testWav = path.join(vm.tempAudioDir, `test_recognition_${Date.now()}.wav`);
 
     // Synthesize test speech using speech_helper.exe
@@ -943,6 +949,143 @@ async function run() {
       assert.ok(res.text.length > 0);
       assert.ok(res.confidence > 0);
       fs.unlinkSync(testWav);
+    }
+  });
+
+  await itAsync("VoiceManager uses haven-voice-cpp /health and /v1/audio/speech as primary engine", async () => {
+    const seen = [];
+    const wavBuf = Buffer.alloc(1200);
+    wavBuf.write("RIFF", 0);
+    wavBuf.writeUInt32LE(wavBuf.length - 8, 4);
+    wavBuf.write("WAVE", 8);
+
+    const mockSrv = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/health") {
+        seen.push("GET /health");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, model_loaded: true, engine: "haven-voice" }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/audio/speech") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          seen.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+          res.writeHead(200, { "Content-Type": "audio/wav" });
+          res.end(wavBuf);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const port = mockSrv.address().port;
+    const tmpDir = path.resolve("./data/test_haven_voice_primary");
+    const targetWav = path.join(tmpDir, "out.wav");
+
+    try {
+      const vm = new VoiceManager({
+        havenVoiceUrl: `http://127.0.0.1:${port}`,
+        havenVoiceModel: "auto",
+        havenVoiceName: "Harper",
+        enableHavenVoice: true,
+        autoStartHavenVoice: false,
+        enableOllamaVoice: false,
+        enableVoiceFallback: false,
+        tempAudioDir: tmpDir
+      });
+      assert.strictEqual(await vm.checkHavenVoiceHealth(), true);
+      assert.strictEqual(vm.getStatus("g-test").voiceBackend, "haven-voice");
+      const out = await vm.synthesizeWav("Test Harper synthesis.", targetWav);
+      assert.strictEqual(out, targetWav);
+      assert.ok(fs.existsSync(targetWav) && fs.statSync(targetWav).size === wavBuf.length);
+      assert.strictEqual(seen[0], "GET /health");
+      assert.strictEqual(seen[1].path, "/v1/audio/speech");
+      assert.strictEqual(seen[1].body.model, "auto");
+      assert.strictEqual(seen[1].body.voice, "Harper");
+      assert.strictEqual(seen[1].body.response_format, "wav");
+    } finally {
+      mockSrv.close();
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await itAsync("VoiceManager auto-starts haven-voice-cpp on ECONNREFUSED and skips non-loopback hosts", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag2-haven-voice-autostart-"));
+    const mockScript = path.join(tmpDir, "mock_haven_voice.mjs");
+    const spawnCountFile = path.join(tmpDir, "spawns.txt");
+    const targetWav = path.join(tmpDir, "recovered.wav");
+
+    // Pick a free ephemeral port and release it so the initial request hits ECONNREFUSED
+    const probeSrv = http.createServer();
+    await new Promise((r) => probeSrv.listen(0, "127.0.0.1", r));
+    const port = probeSrv.address().port;
+    await new Promise((r) => probeSrv.close(r));
+
+    const scriptSrc = [
+      `import http from "http";`,
+      `import fs from "fs";`,
+      `const args = process.argv.slice(2);`,
+      `const host = args[args.indexOf("--host") + 1] || "127.0.0.1";`,
+      `const port = Number(args[args.indexOf("--port") + 1] || 0);`,
+      `fs.appendFileSync(${JSON.stringify(spawnCountFile)}, "1\\n");`,
+      `const wav = Buffer.alloc(1200);`,
+      `wav.write("RIFF", 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVE", 8);`,
+      `const srv = http.createServer((req, res) => {`,
+      `  if (req.url === "/health") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ ok: true, model_loaded: true })); return; }`,
+      `  if (req.url === "/shutdown") { res.writeHead(200); res.end("bye"); srv.close(() => process.exit(0)); return; }`,
+      `  if (req.method === "POST" && req.url === "/v1/audio/speech") { req.resume(); req.on("end", () => { res.writeHead(200, { "Content-Type": "audio/wav" }); res.end(wav); }); return; }`,
+      `  res.writeHead(404); res.end();`,
+      `});`,
+      `srv.listen(port, host);`
+    ].join("\n");
+    fs.writeFileSync(mockScript, scriptSrc, "utf8");
+
+    try {
+      // Non-loopback host must never attempt local binary spawn
+      const remoteVm = new VoiceManager({
+        havenVoiceUrl: "http://198.51.100.42:11440",
+        havenVoiceBinPath: mockScript,
+        havenVoiceLogDir: tmpDir,
+        tempAudioDir: tmpDir,
+        enableHavenVoice: true,
+        autoStartHavenVoice: false,
+        enableOllamaVoice: false
+      });
+      remoteVm.autoStartHavenVoice = true;
+      assert.strictEqual(await remoteVm.ensureHavenVoiceRunning(), false);
+      assert.strictEqual(fs.existsSync(spawnCountFile), false);
+
+      // Localhost down -> single-flight auto-start -> retry succeeds
+      const localVm = new VoiceManager({
+        havenVoiceUrl: `http://127.0.0.1:${port}`,
+        havenVoiceBinPath: mockScript,
+        havenVoiceLogDir: tmpDir,
+        tempAudioDir: tmpDir,
+        enableHavenVoice: true,
+        autoStartHavenVoice: false,
+        enableOllamaVoice: false,
+        enableVoiceFallback: false,
+        havenVoiceStartTimeoutMs: 6000
+      });
+      localVm.autoStartHavenVoice = true;
+
+      const out = await localVm.synthesizeWav("Self-heal check.", targetWav);
+      assert.strictEqual(out, targetWav);
+      assert.ok(fs.existsSync(targetWav) && fs.statSync(targetWav).size === 1200);
+      const spawns = fs.readFileSync(spawnCountFile, "utf8").trim().split(/\r?\n/);
+      assert.strictEqual(spawns.length, 1);
+    } finally {
+      await new Promise((resolve) => {
+        const req = http.request({ hostname: "127.0.0.1", port, path: "/shutdown", method: "POST", timeout: 1000 }, () => resolve());
+        req.on("error", () => resolve());
+        req.on("timeout", () => { req.destroy(); resolve(); });
+        req.end();
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
   });
 

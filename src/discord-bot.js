@@ -302,6 +302,7 @@ export function createDiscordBot() {
     console.log(`║  HMB Memory    : ${config.enableHmb ? `Active (${hmb.getMemoryCount()} anchors in .hmb)` : "Disabled"}`);
     console.log(`║  Heartbeat     : ${config.enableHeartbeat ? `Active (${(config.heartbeatIntervalMs / 1000).toFixed(0)}s pulse) 💓` : "Disabled"}`);
     console.log(`║  Voice WebRTC  : ${config.enableVoice ? "Active (Speech Synthesis & Playback) 🎙️" : "Disabled"}`);
+    console.log(`║  Voice Engine  : ${config.enableHavenVoice ? `haven-voice-cpp (${config.havenVoiceUrl}, ${config.havenVoiceName}${config.autoStartHavenVoice ? ", auto-start" : ""})` : (config.enableOllamaVoice ? `Ollama MLX (${config.ollamaVoiceUrl}, ${config.ollamaVoiceName})` : "Legacy / Disabled")}`);
     console.log(`║  Voice AutoRead: ${config.voiceAutoRead ? "Enabled (Chat TTS Aloud) 🎙️" : "Disabled"}`);
     console.log(`║  Voice TalkBack: ${config.voiceTalkBack ? "Enabled (Replies Spoken Aloud) 🗣️" : "Disabled"}`);
     console.log(`║  Auto-Talk Mode: ${autoTalkChannels.size > 0 ? `Active (${autoTalkChannels.size} continuous channels) 💬⚡` : (config.autoTalkMode ? "Active 💬⚡" : "Disabled")}`);
@@ -1548,6 +1549,8 @@ export function createDiscordBot() {
             cleanPromptText = "Inspect and respond to this attached video.";
           } else if (inboundMediaRecords.some(m => m.kind === "gif")) {
             cleanPromptText = "React to and analyze this GIF.";
+          } else if (inboundMediaRecords.some(m => m.kind === "document")) {
+            cleanPromptText = "Read and summarize this attached document.";
           } else {
             cleanPromptText = "Inspect and describe this attached image.";
           }
@@ -1883,7 +1886,7 @@ export function createDiscordBot() {
               const spokenReply = cleanTextForSpeech(finalClean, config.voiceTalkBackMaxChars);
               if (spokenReply) {
                 voiceManager.speakText(message.guildId, spokenReply, {
-                  voice: config.ollamaVoiceName || "Harper"
+                  voice: (config.enableHavenVoice ? config.havenVoiceName : config.ollamaVoiceName) || "Harper"
                 }).catch(vErr => {
                   console.warn(`[Voice TalkBack] Notice: ${vErr.message}`);
                 });

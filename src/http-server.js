@@ -478,6 +478,7 @@ export function createHttpActuationServer(
           ".wav": "audio/wav",
           ".mp3": "audio/mpeg",
           ".pdf": "application/pdf",
+          ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
           ".zip": "application/zip"
         };
 

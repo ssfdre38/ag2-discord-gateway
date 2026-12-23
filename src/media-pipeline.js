@@ -8,7 +8,239 @@
 
 import fs from "fs";
 import path from "path";
+import zlib from "zlib";
 import { execFile } from "child_process";
+
+const MAX_DOCX_XML_BYTES = 16 * 1024 * 1024; // 16 MB guard against ZIP bombs
+const MAX_DOCX_PREVIEW_CHARS = 4000;
+
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif", ".heic", ".heif", ".tif", ".tiff", ".svg"]);
+const VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"]);
+const AUDIO_EXTS = new Set([".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".aac", ".wma"]);
+const TEXT_DOC_EXTS = new Set([
+  ".md", ".markdown", ".txt", ".log", ".json", ".jsonl", ".csv", ".tsv",
+  ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".xml", ".html", ".htm", ".css",
+  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".cs", ".cpp", ".cc", ".c", ".h", ".hpp",
+  ".rs", ".go", ".java", ".kt", ".sh", ".ps1", ".bat", ".cmd", ".sql", ".diff", ".patch", ".rtf"
+]);
+const BINARY_DOC_EXTS = new Set([
+  ".docx", ".pdf", ".doc", ".odt", ".pptx", ".ppt", ".xlsx", ".xls", ".ods",
+  ".zip", ".7z", ".tar", ".gz", ".bz2", ".xz"
+]);
+const SPECIFIC_TEXT_EXTS = new Set([...TEXT_DOC_EXTS].filter(e => e !== ".txt"));
+
+function isSafeExt(ext) {
+  return typeof ext === "string" && /^\.[a-z0-9]{1,10}$/i.test(ext);
+}
+
+function isDocMimeType(ct) {
+  if (!ct) return false;
+  return (
+    ct.startsWith("text/") ||
+    ct.includes("wordprocessingml.document") ||
+    ct.includes("openxmlformats-officedocument") ||
+    ct.includes("opendocument") ||
+    ct.includes("application/pdf") ||
+    ct.includes("application/json") ||
+    ct.includes("application/ld+json") ||
+    ct.includes("application/xml") ||
+    ct.includes("application/yaml") ||
+    ct.includes("application/x-yaml") ||
+    ct.includes("application/javascript") ||
+    ct.includes("application/typescript") ||
+    ct.includes("application/sql") ||
+    ct.includes("application/rtf") ||
+    ct.includes("application/msword") ||
+    ct.includes("application/vnd.ms-") ||
+    ct.includes("application/zip") ||
+    ct.includes("application/x-7z-compressed") ||
+    ct.includes("application/gzip")
+  );
+}
+
+function resolveExtFromContentType(rawContentType) {
+  const ct = (rawContentType || "").split(";")[0].trim().toLowerCase();
+  if (!ct || ct === "application/octet-stream" || ct === "binary/octet-stream") return null;
+  if (ct.includes("gif")) return ".gif";
+  if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
+  if (ct.includes("png")) return ".png";
+  if (ct.includes("webp")) return ".webp";
+  if (ct.includes("svg")) return ".svg";
+  if (ct.includes("bmp")) return ".bmp";
+  if (ct.includes("avif")) return ".avif";
+  if (ct.includes("heic")) return ".heic";
+  if (ct.includes("heif")) return ".heif";
+  if (ct.includes("tiff")) return ".tiff";
+  if (ct.includes("audio/mpeg") || ct.includes("audio/mp3")) return ".mp3";
+  if (ct.includes("audio/wav") || ct.includes("audio/x-wav") || ct.includes("audio/wave")) return ".wav";
+  if (ct.includes("audio/ogg") || ct.includes("audio/opus")) return ".ogg";
+  if (ct.includes("audio/flac")) return ".flac";
+  if (ct.includes("audio/aac")) return ".aac";
+  if (ct.includes("audio/mp4") || ct.includes("audio/x-m4a") || ct.includes("audio/m4a")) return ".m4a";
+  if (ct.includes("video/webm")) return ".webm";
+  if (ct.includes("video/quicktime")) return ".mov";
+  if (ct.includes("video/x-matroska")) return ".mkv";
+  if (ct.includes("video/mp4") || ct === "mp4") return ".mp4";
+  if (ct.includes("wordprocessingml.document")) return ".docx";
+  if (ct.includes("spreadsheetml.sheet")) return ".xlsx";
+  if (ct.includes("presentationml.presentation")) return ".pptx";
+  if (ct.includes("application/msword")) return ".doc";
+  if (ct.includes("application/pdf")) return ".pdf";
+  if (ct.includes("text/markdown") || ct.includes("text/x-markdown")) return ".md";
+  if (ct.includes("text/csv")) return ".csv";
+  if (ct.includes("text/tab-separated-values")) return ".tsv";
+  if (ct.includes("text/html")) return ".html";
+  if (ct.includes("text/css")) return ".css";
+  if (ct.includes("text/javascript") || ct.includes("application/javascript")) return ".js";
+  if (ct.includes("application/json") || ct.includes("application/ld+json")) return ".json";
+  if (ct.includes("yaml")) return ".yaml";
+  if (ct.includes("xml")) return ".xml";
+  if (ct.includes("application/rtf") || ct.includes("text/rtf")) return ".rtf";
+  if (ct.includes("application/sql")) return ".sql";
+  if (ct.includes("application/zip")) return ".zip";
+  if (ct.includes("application/x-7z-compressed")) return ".7z";
+  if (ct.includes("application/gzip")) return ".gz";
+  if (ct.startsWith("text/")) return ".txt";
+  return null;
+}
+
+function sniffExtFromBuffer(buffer, preferredExt = "") {
+  if (!buffer || buffer.length === 0) return null;
+  if (buffer.length >= 4 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return ".png";
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return ".jpg";
+  if (buffer.length >= 6) {
+    const sig6 = buffer.subarray(0, 6).toString("ascii");
+    if (sig6 === "GIF87a" || sig6 === "GIF89a") return ".gif";
+  }
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") {
+    return ".webp";
+  }
+  if (buffer.length >= 5 && buffer.subarray(0, 5).toString("ascii") === "%PDF-") return ".pdf";
+  if (buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04) {
+    const zipDocs = new Set([".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip", ".jar", ".vrm"]);
+    return zipDocs.has(preferredExt) ? preferredExt : ".zip";
+  }
+  // Detect UTF-8 printable text (e.g., Markdown/plain text/JSON mislabeled by CDN or lacking extension)
+  const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
+  if (!sample.includes(0x00)) {
+    const text = sample.toString("utf8");
+    let controlCount = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) controlCount++;
+    }
+    if (text.length > 0 && controlCount / text.length < 0.02 && !text.includes("\uFFFD\uFFFD")) {
+      return SPECIFIC_TEXT_EXTS.has(preferredExt) ? preferredExt : ".txt";
+    }
+  }
+  return null;
+}
+
+function classifyMediaKind(contentType, ext) {
+  const ct = (contentType || "").split(";")[0].trim().toLowerCase();
+  if (ct.includes("gif") || ext === ".gif") return "gif";
+  if (ct.startsWith("audio/") || AUDIO_EXTS.has(ext)) return "audio";
+  if (ct.startsWith("video/") || VIDEO_EXTS.has(ext)) return "video";
+  if (ct.startsWith("image/") || IMAGE_EXTS.has(ext)) return "image";
+  if (isDocMimeType(ct) || BINARY_DOC_EXTS.has(ext) || TEXT_DOC_EXTS.has(ext)) return "document";
+  return "document";
+}
+
+function decodeXmlEntities(str) {
+  return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function readZipEntryBuffer(zipBuf, entryName, maxUncompressedBytes = MAX_DOCX_XML_BYTES) {
+  // Scan backwards for End of Central Directory signature (0x06054b50)
+  const minEocdOffset = Math.max(0, zipBuf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= minEocdOffset; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return null;
+
+  const cdEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > zipBuf.length) return null;
+
+  let ptr = cdOffset;
+  for (let i = 0; i < cdEntries; i++) {
+    if (ptr + 46 > zipBuf.length) break;
+    if (zipBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+
+    const method = zipBuf.readUInt16LE(ptr + 10);
+    const compressedSize = zipBuf.readUInt32LE(ptr + 20);
+    const uncompressedSize = zipBuf.readUInt32LE(ptr + 24);
+    const nameLen = zipBuf.readUInt16LE(ptr + 28);
+    const extraLen = zipBuf.readUInt16LE(ptr + 30);
+    const commentLen = zipBuf.readUInt16LE(ptr + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(ptr + 42);
+
+    const name = zipBuf.toString("utf8", ptr + 46, ptr + 46 + nameLen);
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    if (name !== entryName) continue;
+    if (uncompressedSize > maxUncompressedBytes) {
+      throw new Error(`DOCX entry ${entryName} exceeds ${maxUncompressedBytes} byte safety limit`);
+    }
+    if (localHeaderOffset + 30 > zipBuf.length) return null;
+    if (zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) return null;
+
+    const localNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compressedSize > zipBuf.length) return null;
+
+    const rawData = zipBuf.subarray(dataStart, dataStart + compressedSize);
+    if (method === 0) {
+      return Buffer.from(rawData);
+    }
+    if (method === 8) {
+      return zlib.inflateRawSync(rawData, { maxOutputLength: maxUncompressedBytes });
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function wordXmlToPlainText(xml) {
+  if (!xml || typeof xml !== "string") return "";
+  // Preserve structural breaks, tabs, and single-line table rows before stripping XML tags
+  const normalized = xml
+    .replace(/<w:tab\b[^>]*\/?>/gi, "\t")
+    .replace(/<w:(?:br|cr)\b[^>]*\/?>/gi, "\n")
+    .replace(/<\/w:p>\s*(?=<\/w:tc>)/gi, "")
+    .replace(/<\/w:tc>\s*(?=<w:tc\b)/gi, " | ")
+    .replace(/<\/w:tc>/gi, "")
+    .replace(/<\/w:tr>/gi, "\n")
+    .replace(/<\/w:p>/gi, "\n")
+    .replace(/<[^>]+>/g, "");
+
+  return decodeXmlEntities(normalized)
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\|/g, " |")
+    .replace(/\|\s*\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 export class MediaPipeline {
   constructor(options = {}) {
@@ -70,18 +302,7 @@ export class MediaPipeline {
       for (const att of message.attachments.values()) {
         const contentType = (att.contentType || "").toLowerCase();
         const ext = path.extname(att.name || "").toLowerCase();
-        const isAudioExt = [".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".aac", ".wma"].includes(ext);
-
-        let kind = "image";
-        if (contentType.includes("gif") || ext === ".gif") {
-          kind = "gif";
-        } else if (contentType.startsWith("audio/") || isAudioExt) {
-          kind = "audio";
-        } else if (contentType.startsWith("video/") || [".mp4", ".webm", ".mov"].includes(ext)) {
-          kind = "video";
-        } else if (contentType.startsWith("image/") || [".png", ".jpg", ".jpeg", ".webp", ".bmp"].includes(ext)) {
-          kind = "image";
-        }
+        const kind = classifyMediaKind(contentType, ext);
 
         items.push({
           kind,
@@ -154,15 +375,15 @@ export class MediaPipeline {
             name: "tenor_gif"
           });
         }
-      } else if (/\.(png|jpg|jpeg|gif|webp|mp4|webm|mp3|wav|ogg|opus|m4a|flac|aac)(\?[^\s]*)?$/i.test(rawUrl)) {
+      } else if (/\.(png|jpg|jpeg|gif|webp|mp4|webm|mp3|wav|ogg|opus|m4a|flac|aac|docx|pdf|md|txt|csv|json|yaml|yml|log|patch|diff)(\?[^\s]*)?$/i.test(rawUrl)) {
         if (!items.some(it => it.url === rawUrl)) {
-          const isGif = lower.includes(".gif");
-          const isVideo = lower.includes(".mp4") || lower.includes(".webm");
-          const isAudio = /\.(mp3|wav|ogg|opus|m4a|flac|aac)(\?|$)/i.test(lower);
+          const cleanUrlPath = rawUrl.split("?")[0];
+          const urlExt = path.extname(cleanUrlPath).toLowerCase();
+          const kind = classifyMediaKind("", urlExt);
           items.push({
-            kind: isGif ? "gif" : (isAudio ? "audio" : (isVideo ? "video" : "image")),
+            kind,
             url: rawUrl,
-            name: `url_media_${Date.now()}`
+            name: kind === "document" ? (path.basename(cleanUrlPath) || `url_document_${Date.now()}${urlExt}`) : `url_media_${Date.now()}${urlExt}`
           });
         }
       }
@@ -206,7 +427,7 @@ export class MediaPipeline {
    * @param {string} preferredExt
    * @returns {Promise<string|null>} Local file path
    */
-  async downloadMedia(url, preferredExt = ".png") {
+  async downloadMedia(url, preferredExt = ".bin") {
     try {
       const res = await fetch(url, {
         signal: AbortSignal.timeout(15000)
@@ -216,19 +437,26 @@ export class MediaPipeline {
       const buffer = Buffer.from(await res.arrayBuffer());
       if (buffer.length === 0) return null;
 
-      let ext = preferredExt;
-      const contentType = (res.headers.get("content-type") || "").toLowerCase();
-      if (contentType.includes("gif")) ext = ".gif";
-      else if (contentType.includes("jpeg") || contentType.includes("jpg")) ext = ".jpg";
-      else if (contentType.includes("png")) ext = ".png";
-      else if (contentType.includes("webp")) ext = ".webp";
-      else if (contentType.includes("audio/mpeg") || contentType.includes("audio/mp3")) ext = ".mp3";
-      else if (contentType.includes("audio/wav") || contentType.includes("audio/x-wav") || contentType.includes("audio/wave")) ext = ".wav";
-      else if (contentType.includes("audio/ogg") || contentType.includes("audio/opus")) ext = ".ogg";
-      else if (contentType.includes("audio/flac")) ext = ".flac";
-      else if (contentType.includes("audio/aac")) ext = ".aac";
-      else if (contentType.includes("audio/mp4") || contentType.includes("audio/x-m4a") || contentType.includes("audio/m4a")) ext = ".m4a";
-      else if (contentType.includes("video/mp4") || contentType === "mp4") ext = ".mp4";
+      const safePref = isSafeExt(preferredExt) ? preferredExt.toLowerCase() : "";
+      const headerExt = resolveExtFromContentType(res.headers.get("content-type") || "");
+      const sniffedExt = sniffExtFromBuffer(buffer, safePref);
+
+      const isBinaryImageExt = (e) => IMAGE_EXTS.has(e) && e !== ".svg";
+      let ext = safePref || ".bin";
+      if (sniffedExt && sniffedExt !== ".txt") {
+        // Binary magic bytes (.png, .jpg, .gif, .webp, .pdf, .zip/OOXML) are authoritative
+        ext = sniffedExt;
+      } else if (sniffedExt === ".txt" && (isBinaryImageExt(headerExt) || (!headerExt && isBinaryImageExt(safePref)))) {
+        // A mislabeled PNG/JPEG/etc. whose bytes are actually printable UTF-8 text must never stay an image extension
+        ext = ".txt";
+      } else if (headerExt) {
+        // Preserve specific text extensions (e.g., .md, .json, .py) when CDN reports generic text/plain
+        const keepSpecificText = headerExt === ".txt" && SPECIFIC_TEXT_EXTS.has(safePref);
+        ext = keepSpecificText ? safePref : headerExt;
+      } else if (sniffedExt === ".txt") {
+        // Only fall back to .txt when neither header nor safe preferred extension is more specific (e.g. .svg, .md)
+        ext = (SPECIFIC_TEXT_EXTS.has(safePref) || safePref === ".svg") ? safePref : ".txt";
+      }
 
       const filename = `media_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`;
       const localPath = path.join(this.cacheDir, filename);
@@ -258,19 +486,7 @@ export class MediaPipeline {
         (err) => {
           if (!err && fs.existsSync(outputPath)) {
             resolve(outputPath);
-          } else if (m.kind === "audio") {
-        const metaParts = [`${(m.sizeBytes / 1024).toFixed(1)} KB`];
-        if (m.durationSecs != null && Number.isFinite(Number(m.durationSecs))) {
-          metaParts.push(`${Number(m.durationSecs).toFixed(1)}s`);
-        }
-        if (m.codec) metaParts.push(m.codec);
-        if (m.sampleRate) metaParts.push(`${m.sampleRate}Hz`);
-        block += `• 🎵 Audio: ${m.localPath} (${metaParts.join(", ")})\n`;
-        if (m.listenPath) {
-          block += `  → Listening Copy: ${m.listenPath}\n`;
-        }
-        block += `  → Note: Listen to \`${m.listenPath || m.localPath}\` directly using \`read_file\` to hear the vocals, music, or voice message.\n`;
-      } else {
+          } else {
             resolve(null);
           }
         }
@@ -296,19 +512,7 @@ export class MediaPipeline {
         (err) => {
           if (!err && fs.existsSync(outputPath)) {
             resolve(outputPath);
-          } else if (m.kind === "audio") {
-        const metaParts = [`${(m.sizeBytes / 1024).toFixed(1)} KB`];
-        if (m.durationSecs != null && Number.isFinite(Number(m.durationSecs))) {
-          metaParts.push(`${Number(m.durationSecs).toFixed(1)}s`);
-        }
-        if (m.codec) metaParts.push(m.codec);
-        if (m.sampleRate) metaParts.push(`${m.sampleRate}Hz`);
-        block += `• 🎵 Audio: ${m.localPath} (${metaParts.join(", ")})\n`;
-        if (m.listenPath) {
-          block += `  → Listening Copy: ${m.listenPath}\n`;
-        }
-        block += `  → Note: Listen to \`${m.listenPath || m.localPath}\` directly using \`read_file\` to hear the vocals, music, or voice message.\n`;
-      } else {
+          } else {
             resolve(null);
           }
         }
@@ -410,6 +614,51 @@ export class MediaPipeline {
   }
 
   /**
+   * Extract plain text, counts, and a sidecar UTF-8 .txt file from a .docx (OOXML ZIP) document
+   * using Node built-in zlib with ZIP-bomb safety guards.
+   * @param {string} docxPath
+   * @param {number} [previewChars=MAX_DOCX_PREVIEW_CHARS]
+   * @returns {{text: string, preview: string, wordCount: number, paragraphCount: number, charCount: number, truncated: boolean, extractedTextPath: string|null}|null}
+   */
+  extractDocxInfo(docxPath, previewChars = MAX_DOCX_PREVIEW_CHARS) {
+    if (!fs.existsSync(docxPath)) return null;
+    try {
+      const zipBuf = fs.readFileSync(docxPath);
+      if (zipBuf.length < 22) return null;
+
+      const docXmlBuf = readZipEntryBuffer(zipBuf, "word/document.xml");
+      if (!docXmlBuf) return null;
+
+      const sections = [wordXmlToPlainText(docXmlBuf.toString("utf8"))];
+      const footnotesBuf = readZipEntryBuffer(zipBuf, "word/footnotes.xml");
+      if (footnotesBuf) {
+        const fnText = wordXmlToPlainText(footnotesBuf.toString("utf8"));
+        if (fnText) sections.push(`[Footnotes]\n${fnText}`);
+      }
+
+      const fullText = sections.filter(Boolean).join("\n\n").trim();
+      const charCount = fullText.length;
+      const wordCount = fullText ? fullText.split(/\s+/).filter(Boolean).length : 0;
+      const paragraphCount = fullText ? fullText.split(/\n+/).map(l => l.trim()).filter(Boolean).length : 0;
+      const truncated = charCount > previewChars;
+      const preview = truncated ? fullText.slice(0, previewChars).trimEnd() : fullText;
+
+      let extractedTextPath = null;
+      if (fullText) {
+        const ext = path.extname(docxPath);
+        const sidecar = path.join(path.dirname(docxPath), `${path.basename(docxPath, ext)}_extracted.txt`);
+        fs.writeFileSync(sidecar, fullText, "utf8");
+        extractedTextPath = sidecar;
+      }
+
+      return { text: fullText, preview, wordCount, paragraphCount, charCount, truncated, extractedTextPath };
+    } catch (err) {
+      console.warn(`[MediaPipeline] DOCX extraction failed for ${docxPath}: ${err.message}`);
+      return null;
+    }
+  }
+
+  /**
    * Process all media in a message, downloading files, extracting keyframes, and running OCR.
    * @param {Object} message - Discord.js Message
    * @returns {Promise<Array<Object>>} Processed media records
@@ -438,18 +687,32 @@ export class MediaPipeline {
       if (!targetUrl) continue;
 
       const itemExt = path.extname((item.name || targetUrl.split("?")[0] || "")).toLowerCase();
-      const preferredExt = item.kind === "gif"
-        ? ".gif"
-        : item.kind === "video"
-          ? ".mp4"
-          : item.kind === "audio"
-            ? (itemExt || ".ogg")
-            : ".png";
+      const headerExt = resolveExtFromContentType(item.contentType || "");
+      const preferredExt = isSafeExt(itemExt)
+        ? itemExt
+        : headerExt
+          ? headerExt
+          : item.kind === "document"
+            ? ".bin"
+            : item.kind === "gif"
+              ? ".gif"
+              : item.kind === "video"
+                ? ".mp4"
+                : item.kind === "audio"
+                  ? ".ogg"
+                  : ".png";
       const localPath = await this.downloadMedia(targetUrl, preferredExt);
       if (!localPath || !fs.existsSync(localPath)) continue;
 
+      const localExt = path.extname(localPath).toLowerCase();
+      let resolvedKind = item.kind;
+      // If magic bytes or headers revealed a non-image document (e.g. .md/.txt/.pdf mislabeled as image), reclassify immediately
+      if (resolvedKind === "image" && (BINARY_DOC_EXTS.has(localExt) || TEXT_DOC_EXTS.has(localExt) || localExt === ".bin")) {
+        resolvedKind = "document";
+      }
+
       const record = {
-        kind: item.kind,
+        kind: resolvedKind,
         originalName: item.name,
         localPath,
         url: targetUrl,
@@ -457,17 +720,42 @@ export class MediaPipeline {
       };
       if (item.durationSecs != null) record.durationSecs = item.durationSecs;
 
-      // Process GIFs and Videos with ffmpeg (plus audio track extraction on real videos)
-      if (item.kind === "gif" || item.kind === "video") {
+      // Process Documents (.docx & plain-text docs), GIFs/Videos with ffmpeg, and Audio streams with ffprobe
+      if (resolvedKind === "document" && localExt === ".docx") {
+        const docInfo = this.extractDocxInfo(localPath);
+        if (docInfo) {
+          if (docInfo.extractedTextPath) record.extractedTextPath = docInfo.extractedTextPath;
+          if (docInfo.preview) record.textPreview = docInfo.preview;
+          record.wordCount = docInfo.wordCount;
+          record.paragraphCount = docInfo.paragraphCount;
+          record.charCount = docInfo.charCount;
+          record.truncated = docInfo.truncated;
+        }
+      } else if (resolvedKind === "document" && TEXT_DOC_EXTS.has(localExt)) {
+        try {
+          const fullText = fs.readFileSync(localPath, "utf8").replace(/\r\n/g, "\n").trim();
+          const charCount = fullText.length;
+          const wordCount = fullText ? fullText.split(/\s+/).filter(Boolean).length : 0;
+          const paragraphCount = fullText ? fullText.split(/\n+/).map(l => l.trim()).filter(Boolean).length : 0;
+          const truncated = charCount > MAX_DOCX_PREVIEW_CHARS;
+          record.textPreview = truncated ? fullText.slice(0, MAX_DOCX_PREVIEW_CHARS).trimEnd() : fullText;
+          record.wordCount = wordCount;
+          record.paragraphCount = paragraphCount;
+          record.charCount = charCount;
+          record.truncated = truncated;
+        } catch (err) {
+          console.warn(`[MediaPipeline] Text document preview failed for ${localPath}: ${err.message}`);
+        }
+      } else if (resolvedKind === "gif" || resolvedKind === "video") {
         const [frame, storyboard, videoAudio] = await Promise.all([
           this.extractKeyframe(localPath),
           this.extractStoryboard(localPath),
-          item.kind === "video" ? this.extractAudioProxy(localPath, "_audio.mp3") : Promise.resolve(null)
+          resolvedKind === "video" ? this.extractAudioProxy(localPath, "_audio.mp3") : Promise.resolve(null)
         ]);
         if (frame) record.keyframePath = frame;
         if (storyboard) record.storyboardPath = storyboard;
         if (videoAudio) record.audioPath = videoAudio;
-      } else if (item.kind === "audio") {
+      } else if (resolvedKind === "audio") {
         const audioMeta = await this.prepareAudioRecord(localPath, record.sizeBytes);
         if (audioMeta.durationSecs != null) record.durationSecs = audioMeta.durationSecs;
         if (audioMeta.sampleRate != null) record.sampleRate = audioMeta.sampleRate;
@@ -476,9 +764,9 @@ export class MediaPipeline {
         if (audioMeta.listenPath) record.listenPath = audioMeta.listenPath;
       }
 
-      // OCR Text Detection on main image or extracted keyframe
-      const ocrTarget = record.keyframePath || localPath;
+      // OCR Text Detection on actual images or extracted keyframes only
       if (record.kind === "image" || record.keyframePath) {
+        const ocrTarget = record.keyframePath || localPath;
         const detectedText = await this.runOcr(ocrTarget);
         if (detectedText) record.ocrText = detectedText;
       }
@@ -532,6 +820,21 @@ export class MediaPipeline {
           block += `  → Listening Copy: ${m.listenPath}\n`;
         }
         block += `  → Note: Listen to \`${m.listenPath || m.localPath}\` directly using \`read_file\` to hear the vocals, music, or voice message.\n`;
+      } else if (m.kind === "document") {
+        const metaParts = [`${(m.sizeBytes / 1024).toFixed(1)} KB`];
+        if (m.wordCount != null) metaParts.push(`${m.wordCount} words`);
+        if (m.paragraphCount != null) metaParts.push(`${m.paragraphCount} paragraphs`);
+        block += `• 📄 Document: ${m.localPath} (${metaParts.join(", ")})\n`;
+        if (m.extractedTextPath) {
+          block += `  → Extracted Text: ${m.extractedTextPath}\n`;
+        }
+        if (m.textPreview) {
+          block += `  → Content Preview:\n${m.textPreview}${m.truncated ? `\n... [truncated — read the full file with \`read_file\` on \`${m.extractedTextPath || m.localPath}\`]` : ""}\n`;
+        }
+        const readTarget = m.extractedTextPath || m.localPath;
+        const docExt = path.extname(m.localPath || "").toLowerCase();
+        const isPageDoc = [".pdf", ".docx", ".doc", ".pptx", ".ppt", ".odt", ".odp"].includes(docExt);
+        block += `  → Note: Use \`read_file\` on \`${readTarget}\` to inspect the full document${isPageDoc && m.extractedTextPath ? ` (or \`${m.localPath}\` for visual pages)` : ""}.\n`;
       } else {
         block += `• 🖼️ Image: ${m.localPath} (${(m.sizeBytes / 1024).toFixed(1)} KB)\n`;
         if (m.ocrText) {
@@ -612,14 +915,14 @@ export class MediaPipeline {
     });
 
     // Pattern 1: Markdown image or file link ![alt](path) or [label](file:///path)
-    const mdRegex = /!?\[.*?\]\((?:file:\/\/\/)?([a-zA-Z]:[^\)\s]+\.(?:png|jpg|jpeg|gif|webp|bmp|svg|mp4|webm|mov|mkv|wav|mp3|ogg|flac|m4a|zip|tar|gz|7z|pdf|stl|obj|vrm|fbx|gltf|glb|py|js|ts|cs|cpp|c|h|hpp|sh|ps1|diff|patch|json|sql|log|txt))\)/gi;
+    const mdRegex = /!?\[.*?\]\((?:file:\/\/\/)?([a-zA-Z]:[^\)\s]+\.(?:png|jpg|jpeg|gif|webp|bmp|svg|mp4|webm|mov|mkv|wav|mp3|ogg|flac|m4a|zip|tar|gz|7z|pdf|docx|stl|obj|vrm|fbx|gltf|glb|py|js|ts|cs|cpp|c|h|hpp|sh|ps1|diff|patch|json|sql|log|txt))\)/gi;
     let match;
     while ((match = mdRegex.exec(workingText)) !== null) {
       tryAddFile(match[1]);
     }
 
     // Pattern 2: Standalone Windows absolute path (supporting backslashes, forward slashes, and file:///)
-    const pathRegex = /(?:file:\/\/\/)?([a-zA-Z]:[\\\/][^\s<>"'`\)\(\]]+\.(?:png|jpg|jpeg|gif|webp|bmp|svg|mp4|webm|mov|mkv|wav|mp3|ogg|flac|m4a|zip|tar|gz|7z|pdf|stl|obj|vrm|fbx|gltf|glb|py|js|ts|cs|cpp|c|h|hpp|sh|ps1|diff|patch|json|sql|log|txt))\b/gi;
+    const pathRegex = /(?:file:\/\/\/)?([a-zA-Z]:[\\\/][^\s<>"'`\)\(\]]+\.(?:png|jpg|jpeg|gif|webp|bmp|svg|mp4|webm|mov|mkv|wav|mp3|ogg|flac|m4a|zip|tar|gz|7z|pdf|docx|stl|obj|vrm|fbx|gltf|glb|py|js|ts|cs|cpp|c|h|hpp|sh|ps1|diff|patch|json|sql|log|txt))\b/gi;
     while ((match = pathRegex.exec(workingText)) !== null) {
       tryAddFile(match[1]);
     }

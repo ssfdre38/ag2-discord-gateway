@@ -1,7 +1,57 @@
 import assert from "assert";
 import fs from "fs";
 import path from "path";
+import zlib from "zlib";
 import { MediaPipeline } from "../src/media-pipeline.js";
+
+function buildTestZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, "utf8");
+    const rawBuf = Buffer.from(e.content, "utf8");
+    const method = e.method ?? 8;
+    const compBuf = method === 8 ? zlib.deflateRawSync(rawBuf) : rawBuf;
+
+    // Simulate data-descriptor flag on first header (0 sizes in local header, real sizes in Central Directory)
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(e.zeroLocalSizes ? 0x0008 : 0, 6);
+    lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(e.zeroLocalSizes ? 0 : compBuf.length, 18);
+    lh.writeUInt32LE(e.zeroLocalSizes ? 0 : rawBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    lh.writeUInt16LE(0, 28);
+    localParts.push(lh, nameBuf, compBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(e.zeroLocalSizes ? 0x0008 : 0, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(compBuf.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+
+    offset += lh.length + nameBuf.length + compBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
 
 console.log("\n=======================================================");
 console.log("   🎨 AG2 DISCORD GATEWAY // MEDIA PIPELINE TEST");
@@ -281,6 +331,182 @@ async function run() {
       fs.unlinkSync(testMp4);
       fs.unlinkSync(proxyAudio);
     }
+  });
+
+  it("extractMediaItems detects .docx attachments by extension, MIME type, and direct URL", () => {
+    const mockMessage = {
+      content: "Also check https://example.com/specs/plan.docx?dl=1",
+      attachments: new Map([
+        ["d1", { url: "https://cdn.discordapp.com/attachments/1/notes.docx", name: "notes.docx", contentType: "", size: 12000 }],
+        ["d2", { url: "https://cdn.discordapp.com/attachments/1/upload_no_ext", name: "report", contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", size: 24000 }]
+      ]),
+      embeds: [],
+      stickers: new Map()
+    };
+
+    const items = pipeline.extractMediaItems(mockMessage);
+    assert.strictEqual(items.length, 3, `Expected 3 document items, got ${items.length}`);
+    assert(items.every(i => i.kind === "document"), "All matched items should have kind 'document'");
+  });
+
+  it("extractDocxInfo parses DEFLATE/STORE ZIP entries, entities, tables, footnotes, and handles corrupt input", () => {
+    const testDir = path.resolve(process.cwd(), "data", "test_media_cache");
+    if (!fs.existsSync(testDir)) fs.mkdirSync(testDir, { recursive: true });
+    const docxPath = path.join(testDir, "spec_test.docx");
+    const corruptPath = path.join(testDir, "corrupt.docx");
+
+    const docXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:r><w:t>Architecture &amp; Scope</w:t></w:r><w:tab/><w:r><w:t>v1.0</w:t></w:r></w:p>
+          <w:p><w:r><w:t>Line 1</w:t></w:r><w:br/><w:r><w:t>Line 2 &lt;verified&gt; &#x2014; ok</w:t></w:r></w:p>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Key</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Val</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:body>
+      </w:document>`;
+    const fnXml = `<w:footnotes><w:footnote><w:p><w:r><w:t>Footnote alpha</w:t></w:r></w:p></w:footnote></w:footnotes>`;
+
+    fs.writeFileSync(docxPath, buildTestZip([
+      { name: "word/document.xml", content: docXml, method: 8, zeroLocalSizes: true },
+      { name: "word/footnotes.xml", content: fnXml, method: 0 }
+    ]));
+    fs.writeFileSync(corruptPath, Buffer.from("not a zip archive"));
+
+    const info = pipeline.extractDocxInfo(docxPath, 40);
+    assert(info !== null, "Expected valid DOCX extraction");
+    assert(info.text.includes("Architecture & Scope\tv1.0"), `Unexpected text: ${info.text}`);
+    assert(info.text.includes("Line 1\nLine 2 <verified> — ok"), "Expected <w:br/> and XML entity decoding");
+    assert(info.text.includes("Key | Val"), `Expected single-line table row, got: ${info.text}`);
+    assert(info.text.includes("[Footnotes]\nFootnote alpha"), "Expected footnotes extraction");
+    assert(info.wordCount > 5 && info.paragraphCount >= 4, "Expected word and paragraph counts");
+    assert.strictEqual(info.truncated, true, "Expected truncation flag when previewChars=40");
+    assert(info.extractedTextPath && fs.existsSync(info.extractedTextPath), "Expected sidecar _extracted.txt file");
+
+    const promptBlock = pipeline.formatPromptInjection([{
+      kind: "document",
+      localPath: docxPath,
+      sizeBytes: fs.statSync(docxPath).size,
+      extractedTextPath: info.extractedTextPath,
+      textPreview: info.preview,
+      wordCount: info.wordCount,
+      paragraphCount: info.paragraphCount,
+      truncated: info.truncated
+    }]);
+    assert(promptBlock.includes("📄 Document:"));
+    assert(promptBlock.includes("Extracted Text:"));
+    assert(promptBlock.includes("truncated"));
+
+    assert.strictEqual(pipeline.extractDocxInfo(corruptPath), null, "Corrupt DOCX should return null safely");
+
+    fs.unlinkSync(info.extractedTextPath);
+    fs.unlinkSync(docxPath);
+    fs.unlinkSync(corruptPath);
+  });
+
+  it("extractOutgoingMedia detects standalone and markdown .docx paths", () => {
+    const testDir = path.resolve(process.cwd(), "data", "test_media_cache");
+    if (!fs.existsSync(testDir)) fs.mkdirSync(testDir, { recursive: true });
+    const docxA = path.join(testDir, "summary.docx");
+    const docxB = path.join(testDir, "appendix.docx");
+    fs.writeFileSync(docxA, Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    fs.writeFileSync(docxB, Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+
+    const res = pipeline.extractOutgoingMedia(`Done: ${docxA} and [Appendix](${docxB})`);
+    assert.strictEqual(res.filesToAttach.length, 2, `Expected 2 docx attachments, got ${res.filesToAttach.length}`);
+
+    fs.unlinkSync(docxA);
+    fs.unlinkSync(docxB);
+  });
+
+  it("extractMediaItems classifies .md, .txt, .pdf, .json, and unknown attachments as document (never image)", () => {
+    const mockMessage = {
+      content: "Check https://example.com/notes.md and https://example.com/spec.pdf?dl=1",
+      attachments: new Map([
+        ["t1", { url: "https://cdn.discordapp.com/attachments/1/brief.md", name: "brief.md", contentType: "text/markdown; charset=utf-8", size: 1100 }],
+        ["t2", { url: "https://cdn.discordapp.com/attachments/1/log.txt", name: "log.txt", contentType: "", size: 500 }],
+        ["t3", { url: "https://cdn.discordapp.com/attachments/1/report.pdf", name: "report.pdf", contentType: "application/pdf", size: 22000 }],
+        ["t4", { url: "https://cdn.discordapp.com/attachments/1/data.json", name: "data.json", contentType: "application/json", size: 900 }],
+        ["t5", { url: "https://cdn.discordapp.com/attachments/1/mystery.bin", name: "mystery.bin", contentType: "application/octet-stream", size: 400 }]
+      ]),
+      embeds: [],
+      stickers: new Map()
+    };
+
+    const items = pipeline.extractMediaItems(mockMessage);
+    assert.strictEqual(items.length, 7, `Expected 7 document items, got ${items.length}`);
+    assert(items.every(i => i.kind === "document"), `Expected all document items, got: ${items.map(i => `${i.name}:${i.kind}`).join(", ")}`);
+  });
+
+  await itAsync("processInboundMedia preserves document extensions, sniffs magic bytes, and previews UTF-8 text without OCR", async () => {
+    const http = await import("http");
+    const fixtures = {
+      "/brief.md": { ct: "text/plain; charset=utf-8", body: Buffer.from("# Weekly Audit\n\nThree.js r188 shipped today.\n", "utf8") },
+      "/spec.pdf": { ct: "application/octet-stream", body: Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "binary") },
+      "/fake.png": { ct: "image/png", body: Buffer.from("# Misnamed Markdown\nActually UTF-8 text, not a PNG.\n", "utf8") },
+      "/icon.svg": { ct: "image/svg+xml", body: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>', "utf8") },
+      "/real.png": { ct: "application/octet-stream", body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) }
+    };
+
+    const server = http.createServer((req, res) => {
+      const f = fixtures[req.url];
+      if (!f) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { "Content-Type": f.ct });
+      res.end(f.body);
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    try {
+      const mockMessage = {
+        content: "",
+        attachments: new Map([
+          ["m1", { url: `http://127.0.0.1:${port}/brief.md`, name: "brief.md", contentType: "text/markdown", size: 46 }],
+          ["m2", { url: `http://127.0.0.1:${port}/spec.pdf`, name: "spec.pdf", contentType: "application/octet-stream", size: 28 }],
+          ["m3", { url: `http://127.0.0.1:${port}/fake.png`, name: "fake.png", contentType: "image/png", size: 51 }],
+          ["m4", { url: `http://127.0.0.1:${port}/icon.svg`, name: "icon.svg", contentType: "image/svg+xml", size: 48 }],
+          ["m5", { url: `http://127.0.0.1:${port}/real.png`, name: "real.png", contentType: "application/octet-stream", size: 8 }]
+        ]),
+        embeds: [],
+        stickers: new Map()
+      };
+
+      const records = await pipeline.processInboundMedia(mockMessage);
+      assert.strictEqual(records.length, 5);
+
+      const byName = Object.fromEntries(records.map(r => [r.originalName, r]));
+      assert.strictEqual(byName["brief.md"].kind, "document");
+      assert.strictEqual(path.extname(byName["brief.md"].localPath), ".md", `Expected .md, got ${byName["brief.md"].localPath}`);
+      assert(byName["brief.md"].textPreview && byName["brief.md"].textPreview.includes("Weekly Audit"));
+      assert(!byName["brief.md"].ocrText, "Should never run OCR on markdown");
+
+      assert.strictEqual(byName["spec.pdf"].kind, "document");
+      assert.strictEqual(path.extname(byName["spec.pdf"].localPath), ".pdf");
+
+      assert.strictEqual(byName["fake.png"].kind, "document", "Misnamed UTF-8 text should reclassify from image to document");
+      assert.strictEqual(path.extname(byName["fake.png"].localPath), ".txt", `Expected .txt for misnamed markdown, got ${byName["fake.png"].localPath}`);
+      assert(byName["fake.png"].textPreview && byName["fake.png"].textPreview.includes("Misnamed Markdown"));
+
+      assert.strictEqual(byName["icon.svg"].kind, "image");
+      assert.strictEqual(path.extname(byName["icon.svg"].localPath), ".svg");
+
+      assert.strictEqual(byName["real.png"].kind, "image");
+      assert.strictEqual(path.extname(byName["real.png"].localPath), ".png");
+
+      const prompt = pipeline.formatPromptInjection([byName["brief.md"]]);
+      assert(prompt.includes("📄 Document:") && prompt.includes("Weekly Audit"));
+      assert(!prompt.includes("visual pages"), "Plain text markdown should not show visual pages hint");
+
+      for (const r of records) {
+        if (fs.existsSync(r.localPath)) fs.unlinkSync(r.localPath);
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  await itAsync("extractKeyframe and extractStoryboard resolve null cleanly on missing input (no ReferenceError)", async () => {
+    const missing = path.resolve(process.cwd(), "data", "test_media_cache", "does_not_exist.mp4");
+    assert.strictEqual(await pipeline.extractKeyframe(missing), null);
+    assert.strictEqual(await pipeline.extractStoryboard(missing), null);
   });
 
   // Clean test directory
