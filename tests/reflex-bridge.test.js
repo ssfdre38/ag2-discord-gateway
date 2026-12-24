@@ -304,12 +304,17 @@ await test("ReflexWakeRunner enforces non-escalate skip, human-busy yield, daily
 });
 
 await test("buildBoundedWakePrompt and extractStreamJsonResponse stay clean and read-only", () => {
-  const p = buildBoundedWakePrompt({
-    predicate_name: "Stack watch",
-    triage: { salience: 0.9, reason: "crash" },
-    trigger_event: { source: "process", topic: "process.exited.9", summary: "boom", severity: "critical" }
-  });
+  const p = buildBoundedWakePrompt(
+    {
+      predicate_name: "Stack watch",
+      triage: { salience: 0.9, reason: "crash" },
+      trigger_event: { source: "process", topic: "process.exited.9", summary: "boom", severity: "critical" }
+    },
+    [{ tag: "thalamus", title: "Timeout cap", lesson: "Raise HttpClient.Timeout above policy.triage_timeout_ms." }]
+  );
   assert.ok(p.includes("READ-ONLY ONLY"));
+  assert.ok(p.includes("Known Operational Lessons:") && p.includes("[thalamus] Timeout cap"));
+  assert.ok(!buildBoundedWakePrompt({ predicate_name: "Empty" }).includes("Known Operational Lessons:"));
   assert.equal(extractStreamJsonResponse('log line\n{"event":"result","result":{"response":"Checked ok"}}\n'), "Checked ok");
 });
 

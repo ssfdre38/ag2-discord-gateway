@@ -12,7 +12,7 @@
 
 import { spawn } from "child_process";
 
-export function buildBoundedWakePrompt(payload = {}) {
+export function buildBoundedWakePrompt(payload = {}, lessons = []) {
   const name = String(payload.predicate_name || payload.predicateName || "Unnamed predicate").trim();
   const ev = payload.trigger_event || payload.triggerEvent || {};
   const triage = payload.triage || {};
@@ -22,7 +22,7 @@ export function buildBoundedWakePrompt(payload = {}) {
   const summary = String(ev.summary || "").trim();
   const dataJson = ev.data ? JSON.stringify(ev.data) : "{}";
 
-  return [
+  const lines = [
     "[AUTONOMOUS REFLEX WAKE — BOUNDED READ-ONLY INVESTIGATION]",
     "An event-driven interrupt cleared ash-reflex's local thalamus and escalated to you.",
     "STRICT GUARDRAILS:",
@@ -35,7 +35,20 @@ export function buildBoundedWakePrompt(payload = {}) {
     `Summary   : ${summary}`,
     `Triage    : mode=${triage.triage_mode || triage.triageMode || "rules"} salience=${triage.salience ?? "n/a"} reason=${triage.reason || "escalate"}`,
     `Data      : ${dataJson}`
-  ].join("\n");
+  ];
+
+  const validLessons = Array.isArray(lessons) ? lessons.slice(0, 3).filter((l) => l && (l.title || l.lesson)) : [];
+  if (validLessons.length > 0) {
+    lines.push("", "Known Operational Lessons:");
+    for (const l of validLessons) {
+      const tag = l.tag ? `[${l.tag}] ` : "";
+      const title = String(l.title || "Lesson").trim().slice(0, 60);
+      const body = String(l.lesson || "").replace(/\s+/g, " ").trim().slice(0, 140);
+      lines.push(`- ${tag}${title}: ${body}`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 export function extractStreamJsonResponse(stdout = "") {
@@ -158,7 +171,17 @@ export class ReflexWakeRunner {
         this.bridge.recordSelfAction(`reflex-wake:${predicateId}`).catch(() => {});
       }
 
-      const prompt = buildBoundedWakePrompt(payload);
+      let lessons = [];
+      if (this.bridge?.listLessons) {
+        try {
+          const lr = await this.bridge.listLessons(3);
+          if (lr?.ok && Array.isArray(lr.data?.entries)) {
+            lessons = lr.data.entries.slice(0, 3);
+          }
+        } catch {}
+      }
+
+      const prompt = buildBoundedWakePrompt(payload, lessons);
       const result = await this._invokeAgy(prompt);
       const summary = result.text || (result.timedOut ? "Auto-triage timed out." : `Auto-triage exited (${result.code ?? "err"}).`);
       const trimmed = summary.length > 1400 ? `${summary.slice(0, 1397)}...` : summary;
