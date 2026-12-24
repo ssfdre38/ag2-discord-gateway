@@ -19,6 +19,8 @@ import { getSecurityGuard } from "./security-guard.js";
 import { triggerSelfRestart } from "./process-manager.js";
 import { getYouTubeService } from "./youtube-service.js";
 import { DiscordAdminService } from "./discord-admin.js";
+import { getReflexBridge, formatWakeMessage } from "./reflex-bridge.js";
+import { getReflexWakeRunner } from "./reflex-wake-runner.js";
 
 // Dynamic loader for private YouTube Music extension (Local Hook)
 let getYouTubeMusicService = null;
@@ -45,6 +47,11 @@ export function createHttpActuationServer(
 ) {
   const security = securityGuard || getSecurityGuard(config);
   const discordAdmin = new DiscordAdminService({ client, config, agy, securityGuard: security });
+  const reflex = getReflexBridge(config);
+  const wakeRunner = getReflexWakeRunner(config, {
+    bridge: reflex,
+    isHumanBusyFn: () => (agy?.activeRuns?.size || 0) > 0
+  });
   const parseJsonBody = (req) => {
     return new Promise((resolve, reject) => {
       let body = "";
@@ -116,8 +123,14 @@ export function createHttpActuationServer(
     const pathname = fullUrl.pathname;
     const searchParams = fullUrl.searchParams;
 
-    // Verify bearer auth if configured
-    if (!security.verifyHttpAuth(req)) {
+    // Verify bearer auth if configured (reflex wake authenticates with X-Reflex-Secret when set)
+    const isReflexWake = req.method === "POST" && pathname === "/api/reflex/wake";
+    if (isReflexWake && reflex.reflexSecret) {
+      if (!reflex.verifyReflexRequest(req)) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized: Invalid or missing X-Reflex-Secret." });
+        return;
+      }
+    } else if (!security.verifyHttpAuth(req)) {
       sendJson(res, 401, { ok: false, error: "Unauthorized: Invalid or missing API key." });
       return;
     }
@@ -1157,6 +1170,124 @@ export function createHttpActuationServer(
           }
         } catch (adminErr) {
           sendJson(res, mapAdminErrorStatus(adminErr), { ok: false, error: adminErr.message });
+          return;
+        }
+      }
+
+      // ─── ash-reflex Interrupt Bus Bridge (Loopback / X-Reflex-Secret) ───
+      if (pathname.startsWith("/api/reflex/")) {
+        if (isReflexWake) {
+          if (!reflex.verifyReflexRequest(req)) {
+            sendJson(res, 401, { ok: false, error: "Unauthorized: Loopback caller or valid X-Reflex-Secret required." });
+            return;
+          }
+          const body = await parseJsonBody(req);
+          if (!body || (!body.predicate_name && !body.predicateName && !body.trigger_event && !body.triggerEvent)) {
+            sendJson(res, 400, { ok: false, error: "Valid InterruptFiredEvent payload required." });
+            return;
+          }
+          const targetChannelId = reflex.resolveWakeChannelId(body);
+          const channel = await resolveChannel(targetChannelId);
+          if (!channel) {
+            sendJson(res, 404, { ok: false, error: "Could not resolve a target Discord channel for reflex wake." });
+            return;
+          }
+          const content = formatWakeMessage(body);
+          const sent = await channel.send({ content });
+          const willEscalate = body.triage?.decision === "escalate" && wakeRunner.enabled;
+          if (willEscalate) {
+            wakeRunner.runEscalateWake(body, channel).catch((err) => {
+              console.warn(`[Reflex WakeRunner] ${err.message}`);
+            });
+          }
+          sendJson(res, 200, { ok: true, messageId: sent.id, channelId: sent.channelId, escalated: willEscalate });
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/thalamus/stats") {
+          const out = await reflex.getThalamusStats();
+          sendJson(res, out.statusCode, { ...out.data, wake_runner: wakeRunner.getStats() });
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/thalamus/policy") {
+          const out = await reflex.getThalamusPolicy();
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "PUT" && pathname === "/api/reflex/thalamus/policy") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.updateThalamusPolicy(body);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/thalamus/pause") {
+          const out = await reflex.pauseThalamus();
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/thalamus/resume") {
+          const out = await reflex.resumeThalamus();
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/thalamus/self-action") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.recordSelfAction(body?.fingerprint || "");
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/thalamus/ledger") {
+          const limit = parseInt(searchParams.get("limit") || "20", 10) || 20;
+          const out = await reflex.getLedger(limit, searchParams.get("decision") || "", searchParams.get("predicate_id") || "");
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname.startsWith("/api/reflex/thalamus/ledger/") && pathname.endsWith("/note")) {
+          const id = pathname.slice("/api/reflex/thalamus/ledger/".length, -"/note".length).trim();
+          const body = await parseJsonBody(req);
+          const out = await reflex.annotateLedger(id, body?.note || "");
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/status") {
+          const out = await reflex.getStatus();
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/waits") {
+          const includeInactive = searchParams.get("include_inactive") === "true";
+          const out = await reflex.listWaits(includeInactive);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/waits") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.createWait(body);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "DELETE" && pathname.startsWith("/api/reflex/waits/")) {
+          const id = pathname.slice("/api/reflex/waits/".length).trim();
+          const out = await reflex.cancelWait(id);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/emit") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.emitEvent(body);
+          sendJson(res, out.statusCode || 200, out.data || out);
           return;
         }
       }

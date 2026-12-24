@@ -198,5 +198,17 @@ export const config = {
   // Discord Server Administration (Strictly locked to ADMIN_USERS)
   enableDiscordAdmin: process.env.ENABLE_DISCORD_ADMIN !== "false",
   enableGuildMembersIntent: process.env.ENABLE_GUILD_MEMBERS_INTENT === "true",
-  discordAdminAuditPath: process.env.DISCORD_ADMIN_AUDIT_PATH || path.join(process.cwd(), "data", "discord_admin_audit.jsonl")
+  discordAdminAuditPath: process.env.DISCORD_ADMIN_AUDIT_PATH || path.join(process.cwd(), "data", "discord_admin_audit.jsonl"),
+
+  // ash-reflex Zero-Polling Interrupt Bus Bridge (Loopback)
+  enableReflex: process.env.ENABLE_REFLEX !== "false",
+  autoStartReflex: process.env.AUTO_START_REFLEX !== "false",
+  reflexUrl: process.env.REFLEX_URL || "http://127.0.0.1:18910",
+  reflexBinPath: process.env.REFLEX_BIN_PATH || "C:\\Users\\admin\\source\\ash-reflex\\bin\\Release\\net10.0\\ash-reflex.exe",
+  reflexSecret: process.env.REFLEX_SECRET || "",
+  reflexWakeChannelId: process.env.REFLEX_WAKE_CHANNEL_ID || "",
+  reflexEnableAutoTurn: process.env.REFLEX_ENABLE_AUTO_TURN === "true",
+  reflexMaxAutoTurnsPerDay: parseInt(process.env.REFLEX_MAX_AUTO_TURNS_PER_DAY || "6", 10),
+  reflexWakeModel: process.env.REFLEX_WAKE_MODEL || "",
+  reflexWakeTimeoutMs: parseInt(process.env.REFLEX_WAKE_TIMEOUT_MS || "90000", 10)
 };

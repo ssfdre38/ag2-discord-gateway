@@ -1,0 +1,146 @@
+/**
+ * ══════════════════════════════════════════════════════════════════════
+ * ⚡ AG2 DISCORD GATEWAY - ADMIN !reflex COMMAND SUITE
+ * Instant phone/desktop control over ash-reflex: status, pause/resume
+ * kill switch, wake ledger, armed predicates, and OS watchers.
+ * ══════════════════════════════════════════════════════════════════════
+ */
+
+import { getReflexBridge } from "./reflex-bridge.js";
+import { getReflexWakeRunner } from "./reflex-wake-runner.js";
+
+export async function handleReflexCommand(message, rawText, { isAdmin, config, bridge = null, wakeRunner = null } = {}) {
+  const clean = String(rawText || "").trim();
+  const lower = clean.toLowerCase();
+  if (lower !== "!reflex" && !lower.startsWith("!reflex ")) return false;
+
+  if (!isAdmin) {
+    await message.reply("⛔ **Permission Denied**: Only authorized administrators can control `ash-reflex`.");
+    return true;
+  }
+
+  const reflex = bridge || getReflexBridge(config);
+  const runner = wakeRunner || getReflexWakeRunner(config);
+  const rest = clean.slice("!reflex".length).trim();
+  const [subRaw = "status", ...args] = rest ? rest.split(/\s+/) : ["status"];
+  const sub = subRaw.toLowerCase();
+
+  if (sub === "pause") {
+    const out = await reflex.pauseThalamus();
+    await message.reply(out.ok
+      ? "⏸️ **Reflex Paused**: Local thalamus kill switch is ON (wakes will log only, zero Discord pings or auto-turns)."
+      : `⚠️ Could not pause \`ash-reflex\`: ${out.data?.error || out.statusCode}`);
+    return true;
+  }
+
+  if (sub === "resume") {
+    const out = await reflex.resumeThalamus();
+    await message.reply(out.ok
+      ? "▶️ **Reflex Resumed**: Thalamus gates and wake dispatch are back online."
+      : `⚠️ Could not resume \`ash-reflex\`: ${out.data?.error || out.statusCode}`);
+    return true;
+  }
+
+  if (sub === "waits" || sub === "list") {
+    const out = await reflex.listWaits(args[0] === "all");
+    if (!out.ok) {
+      await message.reply(`⚠️ Failed listing predicates: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+    const waits = out.data?.waits || [];
+    if (waits.length === 0) {
+      await message.reply("💤 No armed wait predicates right now — sleeping at 0% CPU.");
+      return true;
+    }
+    const lines = waits.slice(0, 12).map((w) =>
+      `• \`${w.id}\` **${w.name}** (${w.state}, \`${w.source_pattern}:${w.topic_pattern}\`${w.watch_pid ? `, pid=${w.watch_pid}` : ""}${w.watch_directory ? `, dir=${w.watch_directory}` : ""})`
+    );
+    await message.reply(`⚡ **Wait Predicates (${waits.length})**\n${lines.join("\n")}`);
+    return true;
+  }
+
+  if (sub === "cancel" && args[0]) {
+    const out = await reflex.cancelWait(args[0]);
+    await message.reply(out.ok
+      ? `🛑 Cancelled predicate \`${args[0]}\`.`
+      : `⚠️ Could not cancel \`${args[0]}\`: ${out.data?.error || out.statusCode}`);
+    return true;
+  }
+
+  if (sub === "ledger") {
+    const limit = Math.min(15, Math.max(1, parseInt(args[0] || "8", 10) || 8));
+    const out = await reflex.getLedger(limit);
+    if (!out.ok) {
+      await message.reply(`⚠️ Failed reading wake ledger: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+    const entries = out.data?.entries || [];
+    if (entries.length === 0) {
+      await message.reply("📒 Wake ledger is empty.");
+      return true;
+    }
+    const lines = entries.map((e) => {
+      const note = e.outcome_note ? ` — _${e.outcome_note.slice(0, 70)}_` : "";
+      return `• \`${e.decision}\` (${e.salience}, ${e.triage_mode}) **${e.predicate_name}** \`[${e.source}:${e.topic}]\` ${e.reason}${note}`;
+    });
+    await message.reply(`📒 **Wake Ledger (last ${entries.length})**\n${lines.join("\n")}`.slice(0, 1950));
+    return true;
+  }
+
+  if (sub === "watch-pid" && args[0]) {
+    const pid = parseInt(args[0], 10);
+    const name = args.slice(1).join(" ") || `Watch PID ${pid}`;
+    const out = await reflex.createWait({
+      name,
+      watch_pid: pid,
+      action_mode: "notify",
+      delivery_channel: "webhook",
+      delivery_target: message.channel.id,
+      one_shot: true
+    });
+    await message.reply(out.ok
+      ? `👁️ Armed OS process-exit watcher \`${out.data?.wait?.id}\` for PID \`${pid}\` (**${name}**).`
+      : `⚠️ Failed arming PID watch: ${out.data?.error || out.statusCode}`);
+    return true;
+  }
+
+  if (sub === "watch-dir" && args[0]) {
+    const dir = args[0];
+    const name = args.slice(1).join(" ") || `Watch ${dir}`;
+    const out = await reflex.createWait({
+      name,
+      watch_directory: dir,
+      topic_pattern: "fs.*",
+      action_mode: "notify",
+      delivery_channel: "webhook",
+      delivery_target: message.channel.id,
+      one_shot: false,
+      cooldown_seconds: 60
+    });
+    await message.reply(out.ok
+      ? `📁 Armed OS filesystem watcher \`${out.data?.wait?.id}\` on \`${dir}\` (**${name}**).`
+      : `⚠️ Failed arming dir watch: ${out.data?.error || out.statusCode}`);
+    return true;
+  }
+
+  // Default: !reflex status
+  const [busRes, thalRes] = await Promise.all([reflex.getStatus(), reflex.getThalamusStats()]);
+  if (!busRes.ok) {
+    await message.reply(`⚠️ \`ash-reflex\` unreachable: ${busRes.data?.error || busRes.statusCode}`);
+    return true;
+  }
+  const s = busRes.data?.status || {};
+  const t = thalRes.ok ? (thalRes.data?.stats || {}) : {};
+  const rs = runner.getStats();
+  const l = t.ledger || {};
+  const stateLabel = t.paused ? "PAUSED ⏸️" : "ACTIVE ⚡";
+  const llmLabel = t.local_llm_enabled ? `local LLM (${t.triage_url})` : "deterministic rules only";
+  await message.reply(
+    `⚡ **ash-reflex Status** — ${stateLabel}\n` +
+    `• Bus: \`${s.armed_count ?? 0}\` armed, \`${s.fired_count ?? 0}\` fired, \`${s.active_directory_watchers ?? 0}\` dir / \`${s.active_process_watchers ?? 0}\` pid watchers\n` +
+    `• Thalamus: ${llmLabel}, \`${l.dispatched_last_hour ?? 0}/${t.max_wakes_per_hour ?? 12}\` wakes/hr\n` +
+    `• Auto-turns: ${rs.enabled ? `ON (${rs.used_last_24h}/${rs.max_per_24h} in 24h, model \`${rs.model}\`)` : "OFF (alerts only)"}\n` +
+    `• Commands: \`!reflex pause | resume | waits | ledger | cancel <id> | watch-pid <pid> [name] | watch-dir <path> [name]\``
+  );
+  return true;
+}

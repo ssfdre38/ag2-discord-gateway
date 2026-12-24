@@ -15,6 +15,8 @@ import {
 } from "./agy-session.js";
 import { HmbMemoryEngine, parseMemoryTag, normalizeHmbCategory } from "./hmb-memory.js";
 import { createHttpActuationServer } from "./http-server.js";
+import { getReflexBridge } from "./reflex-bridge.js";
+import { handleReflexCommand } from "./reflex-commands.js";
 import { getMediaPipeline } from "./media-pipeline.js";
 import { getVoiceManager } from "./voice-manager.js";
 import { getReactionEngine } from "./reaction-engine.js";
@@ -288,6 +290,22 @@ export function createDiscordBot() {
     // Start Cognitive Heartbeat (Ambient Consciousness Pulse)
     if (config.enableHeartbeat) {
       heartbeat.start();
+    }
+
+    // Auto-start ash-reflex zero-polling interrupt bus daemon (non-blocking)
+    if (config.enableReflex) {
+      const reflexBridge = getReflexBridge(config);
+      reflexBridge.ensureRunning()
+        .then((res) => {
+          if (res?.spawned && res?.ok) {
+            console.log(`⚡ [Reflex] Auto-started ash-reflex daemon (PID ${res.pid}) on ${config.reflexUrl}`);
+          } else if (res?.alreadyRunning) {
+            console.log(`⚡ [Reflex] Connected to running ash-reflex daemon on ${config.reflexUrl}`);
+          } else if (!res?.skipped) {
+            console.warn(`[Reflex] Could not auto-start ash-reflex: ${res?.reason || "unknown"}`);
+          }
+        })
+        .catch(() => {});
     }
 
     // Register slash commands across guilds and globally
@@ -788,6 +806,11 @@ export function createDiscordBot() {
       } catch (err) {
         await message.reply(`⚠️ **Telemetry Error**: ${err.message}`);
       }
+      return;
+    }
+
+    if (commandLower === "!reflex" || commandLower.startsWith("!reflex ")) {
+      await handleReflexCommand(message, cleanText, { isAdmin, config });
       return;
     }
 
