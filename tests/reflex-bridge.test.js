@@ -338,4 +338,28 @@ await test("handleReflexCommand enforces admin RBAC and handles pause/status/led
   assert.ok(replies.at(-1).includes("escalate") && replies.at(-1).includes("crash log"));
 });
 
+await test("handleReflexCommand supports watch-name and formats proc/grace in waits", async () => {
+  const replies = [];
+  const created = [];
+  const fakeMsg = { channel: { id: "999" }, reply: async (t) => replies.push(t) };
+  const fakeBridge = {
+    createWait: async (body) => { created.push(body); return { ok: true, data: { wait: { id: "w_name1", watch_pid: 4242 } } }; },
+    listWaits: async () => ({
+      ok: true,
+      data: {
+        waits: [{ id: "w_name1", name: "watch-haven-server", state: "armed", source_pattern: "process", topic_pattern: "process.*", watch_process_name: "haven-server", watch_pid: 4242, restart_grace_seconds: 12 }]
+      }
+    })
+  };
+  const fakeRunner = { getStats: () => ({ enabled: false }) };
+
+  await handleReflexCommand(fakeMsg, "!reflex watch-name haven-server.exe 12", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.equal(created[0].watch_process_name, "haven-server");
+  assert.equal(created[0].restart_grace_seconds, 12);
+  assert.ok(replies.at(-1).includes("w_name1") && replies.at(-1).includes("grace `12s`"));
+
+  await handleReflexCommand(fakeMsg, "!reflex waits", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("proc=haven-server, grace=12s"));
+});
+
 console.log(`🎉 All ${passed}/${passed} ash-reflex bridge tests passed!`);

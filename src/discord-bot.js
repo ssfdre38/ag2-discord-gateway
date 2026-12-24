@@ -1717,9 +1717,14 @@ export function createDiscordBot() {
           presenceManager.restoreBaseline();
         }
 
-        // Check for explicit silence / pass directive
-        const silenceRegex = /\[(?:SILENT|NO_REPLY|PASS|SHH|IGNORE)\]/i;
-        if (silenceRegex.test(buffer)) {
+        // Check for explicit standalone silence / pass directive (ignore mentions inside prose or code)
+        const strippedForSilence = buffer
+          .replace(/```[\s\S]*?```/g, "")
+          .replace(/`[^`]*`/g, "")
+          .replace(/\[(?:REACT|REMEMBER|MEMORY|STATUS|ACTIVITY):\s*[^\]]+\]/gi, "")
+          .trim();
+        const isExplicitSilence = /^(?:\s*\[(?:SILENT|NO_REPLY|PASS|SHH|IGNORE)\]\s*)+$/i.test(strippedForSilence);
+        if (isExplicitSilence) {
           // Still extract and apply any requested expressive reactions
           const { reactions } = reactionEngine.extractReactionTags(buffer);
           for (const rx of reactions) {

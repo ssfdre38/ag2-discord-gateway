@@ -53,7 +53,7 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
       return true;
     }
     const lines = waits.slice(0, 12).map((w) =>
-      `• \`${w.id}\` **${w.name}** (${w.state}, \`${w.source_pattern}:${w.topic_pattern}\`${w.watch_pid ? `, pid=${w.watch_pid}` : ""}${w.watch_directory ? `, dir=${w.watch_directory}` : ""})`
+      `• \`${w.id}\` **${w.name}** (${w.state}, \`${w.source_pattern}:${w.topic_pattern}\`${w.watch_process_name ? `, proc=${w.watch_process_name}, grace=${w.restart_grace_seconds ?? 5}s` : ""}${w.watch_pid ? `, pid=${w.watch_pid}` : ""}${w.watch_directory ? `, dir=${w.watch_directory}` : ""})`
     );
     await message.reply(`⚡ **Wait Predicates (${waits.length})**\n${lines.join("\n")}`);
     return true;
@@ -84,6 +84,29 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
       return `• \`${e.decision}\` (${e.salience}, ${e.triage_mode}) **${e.predicate_name}** \`[${e.source}:${e.topic}]\` ${e.reason}${note}`;
     });
     await message.reply(`📒 **Wake Ledger (last ${entries.length})**\n${lines.join("\n")}`.slice(0, 1950));
+    return true;
+  }
+
+  if (sub === "watch-name" && args[0]) {
+    const procName = args[0].replace(/\.exe$/i, "");
+    const graceRaw = args[1] !== undefined ? parseInt(args[1], 10) : 8;
+    const grace = Number.isFinite(graceRaw) ? Math.min(300, Math.max(0, graceRaw)) : 8;
+    const name = args.slice(2).join(" ") || `watch-${procName}`;
+    const out = await reflex.createWait({
+      name,
+      watch_process_name: procName,
+      restart_grace_seconds: grace,
+      source_pattern: "process",
+      topic_pattern: "process.*",
+      min_severity: "info",
+      action_mode: "notify",
+      delivery_channel: "webhook",
+      delivery_target: message.channel.id,
+      one_shot: true
+    });
+    await message.reply(out.ok
+      ? `👁️ Armed durable watcher \`${out.data?.wait?.id}\` for \`${procName}\` (PID \`${out.data?.wait?.watch_pid ?? "?"}\`, grace \`${grace}s\`).`
+      : `⚠️ Failed arming process-name watch: ${out.data?.error || out.statusCode}`);
     return true;
   }
 
@@ -140,7 +163,7 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
     `• Bus: \`${s.armed_count ?? 0}\` armed, \`${s.fired_count ?? 0}\` fired, \`${s.active_directory_watchers ?? 0}\` dir / \`${s.active_process_watchers ?? 0}\` pid watchers\n` +
     `• Thalamus: ${llmLabel}, \`${l.dispatched_last_hour ?? 0}/${t.max_wakes_per_hour ?? 12}\` wakes/hr\n` +
     `• Auto-turns: ${rs.enabled ? `ON (${rs.used_last_24h}/${rs.max_per_24h} in 24h, model \`${rs.model}\`)` : "OFF (alerts only)"}\n` +
-    `• Commands: \`!reflex pause | resume | waits | ledger | cancel <id> | watch-pid <pid> [name] | watch-dir <path> [name]\``
+    `• Commands: \`!reflex pause | resume | waits | ledger | cancel <id> | watch-name <proc> [grace_s] | watch-pid <pid> [name] | watch-dir <path> [name]\``
   );
   return true;
 }
