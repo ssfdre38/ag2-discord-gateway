@@ -300,6 +300,25 @@ export class ReflexBridge {
     return this.proxyRequest("GET", `/api/autonomy/audit?${params.toString()}`);
   }
 
+  getDigest(hours = 24) {
+    const params = new URLSearchParams({ hours: String(hours) });
+    return this.proxyRequest("GET", `/api/digest?${params.toString()}`);
+  }
+
+  listLessons(limit = 20, tag = "") {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (tag) params.set("tag", tag);
+    return this.proxyRequest("GET", `/api/journal/lessons?${params.toString()}`);
+  }
+
+  addLesson({ title, lesson, tag = "ops" }) {
+    return this.proxyRequest("POST", "/api/journal/lessons", { title, lesson, tag });
+  }
+
+  deleteLesson(id) {
+    return this.proxyRequest("DELETE", `/api/journal/lessons/${encodeURIComponent(id)}`);
+  }
+
   async emitEvent({ source = "gateway", topic, summary, severity = "info", data = undefined }) {
     if (!this.enableReflex || !topic) {
       return { ok: false, skipped: true };

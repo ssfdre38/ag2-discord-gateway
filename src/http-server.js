@@ -1291,6 +1291,34 @@ export function createHttpActuationServer(
           return;
         }
 
+        if (req.method === "GET" && pathname === "/api/reflex/digest") {
+          const hours = parseInt(searchParams.get("hours") || "24", 10) || 24;
+          const out = await reflex.getDigest(hours);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/journal/lessons") {
+          const limit = parseInt(searchParams.get("limit") || "20", 10) || 20;
+          const out = await reflex.listLessons(limit, searchParams.get("tag") || "");
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/journal/lessons") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.addLesson(body || {});
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "DELETE" && pathname.startsWith("/api/reflex/journal/lessons/")) {
+          const id = decodeURIComponent(pathname.slice("/api/reflex/journal/lessons/".length).trim());
+          const out = await reflex.deleteLesson(id);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
         if (req.method === "GET" && pathname === "/api/reflex/status") {
           const out = await reflex.getStatus();
           sendJson(res, out.statusCode, out.data);

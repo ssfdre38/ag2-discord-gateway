@@ -435,4 +435,36 @@ await test("handleReflexCommand supports autonomy policy, audit, grant, and revo
   assert.ok(replies.at(-1).includes("Revoked Tier 2 grant for `rotate_logs`"));
 });
 
+await test("handleReflexCommand supports digest and lessons add/list", async () => {
+  const replies = [];
+  const fakeMsg = { channel: { id: "999" }, reply: async (t) => replies.push(t) };
+  const fakeBridge = {
+    getDigest: async () => ({
+      ok: true,
+      data: {
+        digest: {
+          window_hours: 24,
+          paused: false,
+          watchers: { armed_count: 5, process_watchers: 5, directory_watchers: 0 },
+          wakes: { total: 6, dispatched: 1, fallbacks: 2, by_decision: { drop: 3, log: 2, ping: 1, escalate: 0 } },
+          autonomy: { checks: 3, allowed: 1, blocked: 2 },
+          journal: { total_lessons: 2, latest: [{ title: "HttpClient cap", tag: "thalamus" }] }
+        }
+      }
+    }),
+    addLesson: async ({ title, lesson }) => ({ ok: true, data: { created: true, entry: { id: "ls_1", title, lesson } } }),
+    listLessons: async () => ({ ok: true, data: { total: 1, entries: [{ id: "ls_1", tag: "ops", title: "Timeout", lesson: "Raise HttpClient.Timeout." }] } })
+  };
+  const fakeRunner = { getStats: () => ({ enabled: false }) };
+
+  await handleReflexCommand(fakeMsg, "!reflex digest 24", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("Reflex Digest (last 24h)") && replies.at(-1).includes("HttpClient cap"));
+
+  await handleReflexCommand(fakeMsg, "!reflex lessons add Timeout | Raise client timeout", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("Saved lesson `ls_1`"));
+
+  await handleReflexCommand(fakeMsg, "!reflex lessons", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("Lessons Journal (1/1)") && replies.at(-1).includes("Timeout"));
+});
+
 console.log(`🎉 All ${passed}/${passed} ash-reflex bridge tests passed!`);

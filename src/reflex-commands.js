@@ -67,6 +67,63 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
     return true;
   }
 
+  if (sub === "digest") {
+    const hours = Math.min(168, Math.max(1, parseInt(args[0] || "24", 10) || 24));
+    const out = await reflex.getDigest(hours);
+    if (!out.ok) {
+      await message.reply(`⚠️ Failed building digest: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+    const d = out.data?.digest || {};
+    const w = d.watchers || {};
+    const wk = d.wakes || {};
+    const bd = wk.by_decision || {};
+    const au = d.autonomy || {};
+    const jn = d.journal || {};
+    const latest = (jn.latest || []).map((x) => `  • **${x.title}** \`[${x.tag}]\``).join("\n");
+    await message.reply(
+      `📊 **Reflex Digest (last ${d.window_hours ?? hours}h)** — ${d.paused ? "PAUSED ⏸️" : "ACTIVE ⚡"}\n` +
+      `• Watchers: \`${w.armed_count ?? 0}\` armed (\`${w.process_watchers ?? 0}\` proc / \`${w.directory_watchers ?? 0}\` dir)\n` +
+      `• Wakes: \`${wk.total ?? 0}\` total, \`${wk.dispatched ?? 0}\` dispatched, \`${wk.fallbacks ?? 0}\` fallbacks (drop \`${bd.drop ?? 0}\` / log \`${bd.log ?? 0}\` / ping \`${bd.ping ?? 0}\` / esc \`${bd.escalate ?? 0}\`)\n` +
+      `• Autonomy: \`${au.checks ?? 0}\` checks (\`${au.allowed ?? 0}\` allow / \`${au.blocked ?? 0}\` ask)\n` +
+      `• Lessons: \`${jn.total_lessons ?? 0}\` saved${latest ? `\n${latest}` : ""}`
+    );
+    return true;
+  }
+
+  if (sub === "lessons" || sub === "lesson") {
+    if ((args[0] || "").toLowerCase() === "add") {
+      const payload = args.slice(1).join(" ");
+      const sep = payload.indexOf("|");
+      if (sep <= 0) {
+        await message.reply("Usage: `!reflex lessons add <title> | <lesson>`");
+        return true;
+      }
+      const title = payload.slice(0, sep).trim();
+      const lesson = payload.slice(sep + 1).trim();
+      const out = await reflex.addLesson({ title, lesson });
+      await message.reply(out.ok
+        ? `📝 Saved lesson \`${out.data?.entry?.id}\` (**${title}**${out.data?.created ? "" : ", already existed"}).`
+        : `⚠️ Failed saving lesson: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+
+    const limit = Math.min(15, Math.max(1, parseInt(args[0] || "8", 10) || 8));
+    const out = await reflex.listLessons(limit);
+    if (!out.ok) {
+      await message.reply(`⚠️ Failed listing lessons: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+    const entries = out.data?.entries || [];
+    if (entries.length === 0) {
+      await message.reply("📝 Operational lessons journal is empty.");
+      return true;
+    }
+    const lines = entries.map((e) => `• \`${e.id}\` **[${e.tag}] ${e.title}**: ${e.lesson.slice(0, 120)}`);
+    await message.reply(`📝 **Lessons Journal (${entries.length}/${out.data?.total ?? entries.length})**\n${lines.join("\n")}`.slice(0, 1950));
+    return true;
+  }
+
   if (sub === "autonomy") {
     const mode = (args[0] || "policy").toLowerCase();
     if (mode === "audit") {
@@ -218,7 +275,7 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
     `• Bus: \`${s.armed_count ?? 0}\` armed, \`${s.fired_count ?? 0}\` fired, \`${s.active_directory_watchers ?? 0}\` dir / \`${s.active_process_watchers ?? 0}\` pid watchers\n` +
     `• Thalamus: ${llmLabel}, \`${l.dispatched_last_hour ?? 0}/${t.max_wakes_per_hour ?? 12}\` wakes/hr\n` +
     `• Auto-turns: ${rs.enabled ? `ON (${rs.used_last_24h}/${rs.max_per_24h} in 24h, model \`${rs.model}\`)` : "OFF (alerts only)"}\n` +
-    `• Commands: \`!reflex pause | resume | waits | ledger | autonomy | cancel <id> | watch-name <proc> [grace_s] | watch-pid <pid> [name] | watch-dir <path> [name]\``
+    `• Commands: \`!reflex pause | resume | waits | ledger | digest [h] | lessons | autonomy | cancel <id> | watch-name <proc> [grace_s] | watch-pid <pid> [name] | watch-dir <path> [name]\``
   );
   return true;
 }
