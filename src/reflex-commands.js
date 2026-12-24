@@ -67,6 +67,61 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
     return true;
   }
 
+  if (sub === "autonomy") {
+    const mode = (args[0] || "policy").toLowerCase();
+    if (mode === "audit") {
+      const limit = Math.min(15, Math.max(1, parseInt(args[1] || "8", 10) || 8));
+      const out = await reflex.getAutonomyAudit(limit);
+      if (!out.ok) {
+        await message.reply(`⚠️ Failed reading autonomy audit: ${out.data?.error || out.statusCode}`);
+        return true;
+      }
+      const entries = out.data?.entries || [];
+      if (entries.length === 0) {
+        await message.reply("🧾 Autonomy audit log is empty.");
+        return true;
+      }
+      const lines = entries.map((e) =>
+        `• \`${e.event_type}\` **${e.action}** → \`${e.tier}\` (${e.allowed ? "allow" : "ask"}) ${e.reason}${e.target ? ` \`[${e.target}]\`` : ""}`
+      );
+      await message.reply(`🧾 **Autonomy Audit (last ${entries.length})**\n${lines.join("\n")}`.slice(0, 1950));
+      return true;
+    }
+
+    if (mode === "grant" && args[1]) {
+      const out = await reflex.grantAutonomy(args[1]);
+      await message.reply(out.ok
+        ? `✅ Promoted \`${args[1]}\` to Tier 2 grant (${out.data?.added ? "added" : "already granted"}).`
+        : `⛔ Could not grant \`${args[1]}\`: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+
+    if (mode === "revoke" && args[1]) {
+      const out = await reflex.revokeAutonomy(args[1]);
+      await message.reply(out.ok
+        ? `🛑 Revoked Tier 2 grant for \`${args[1]}\`.`
+        : `⚠️ Could not revoke \`${args[1]}\`: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+
+    const out = await reflex.getAutonomyPolicy();
+    if (!out.ok) {
+      await message.reply(`⚠️ Failed reading autonomy policy: ${out.data?.error || out.statusCode}`);
+      return true;
+    }
+    const p = out.data?.policy || {};
+    const grants = (p.granted_actions || []).length ? p.granted_actions.map((g) => `\`${g}\``).join(", ") : "none";
+    const paths = (p.allowed_self_paths || []).length ? p.allowed_self_paths.map((x) => `\`${x}\``).join(", ") : "none";
+    await message.reply(
+      `🛡️ **Autonomy Policy** — ${p.paused ? "PAUSED (Tier 2 asks)" : "ACTIVE"}\n` +
+      `• Tier 1: ${(p.tier1_actions || []).length} actions | Tier 2: ${(p.tier2_actions || []).length} actions | Hard-locked Tier 3: ${(p.tier3_hard_lock_actions || []).length}\n` +
+      `• Self-lane: ${paths}\n` +
+      `• Grants: ${grants} | Audit entries: \`${p.audit_count ?? 0}\`\n` +
+      `• Use: \`!reflex autonomy [audit [n] | grant <action> | revoke <action>]\``
+    );
+    return true;
+  }
+
   if (sub === "ledger") {
     const limit = Math.min(15, Math.max(1, parseInt(args[0] || "8", 10) || 8));
     const out = await reflex.getLedger(limit);
@@ -163,7 +218,7 @@ export async function handleReflexCommand(message, rawText, { isAdmin, config, b
     `• Bus: \`${s.armed_count ?? 0}\` armed, \`${s.fired_count ?? 0}\` fired, \`${s.active_directory_watchers ?? 0}\` dir / \`${s.active_process_watchers ?? 0}\` pid watchers\n` +
     `• Thalamus: ${llmLabel}, \`${l.dispatched_last_hour ?? 0}/${t.max_wakes_per_hour ?? 12}\` wakes/hr\n` +
     `• Auto-turns: ${rs.enabled ? `ON (${rs.used_last_24h}/${rs.max_per_24h} in 24h, model \`${rs.model}\`)` : "OFF (alerts only)"}\n` +
-    `• Commands: \`!reflex pause | resume | waits | ledger | cancel <id> | watch-name <proc> [grace_s] | watch-pid <pid> [name] | watch-dir <path> [name]\``
+    `• Commands: \`!reflex pause | resume | waits | ledger | autonomy | cancel <id> | watch-name <proc> [grace_s] | watch-pid <pid> [name] | watch-dir <path> [name]\``
   );
   return true;
 }

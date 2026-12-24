@@ -362,4 +362,77 @@ await test("handleReflexCommand supports watch-name and formats proc/grace in wa
   assert.ok(replies.at(-1).includes("proc=haven-server, grace=12s"));
 });
 
+await test("ReflexWakeRunner enforces live autonomy gate (deny, unreachable, allow)", async () => {
+  const notes = [];
+  let mode = "deny";
+  const fakeBridge = {
+    annotateLedger: async (id, note) => { notes.push({ id, note }); return { ok: true }; },
+    recordSelfAction: async () => ({ ok: true }),
+    checkAutonomy: async () => {
+      if (mode === "down") return { ok: false, statusCode: 502 };
+      if (mode === "deny") return { ok: true, data: { decision: { allowed: false, requires_approval: true, reason: "thalamus_paused" } } };
+      return { ok: true, data: { decision: { allowed: true, requires_approval: false, reason: "tier1_green_light" } } };
+    }
+  };
+  const makeSpawn = () => () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    process.nextTick(() => {
+      child.stdout.emit("data", Buffer.from(JSON.stringify({ event: "result", result: { response: "Gate passed." } }) + "\n"));
+      child.emit("close", 0);
+    });
+    return child;
+  };
+  const runner = new ReflexWakeRunner(
+    { reflexEnableAutoTurn: true, reflexMaxAutoTurnsPerDay: 5, agyPath: "agy", communityModel: "m" },
+    { bridge: fakeBridge, isHumanBusyFn: () => false, spawn: makeSpawn() }
+  );
+  const payload = { predicate_id: "w_gate", triage: { decision: "escalate", ledger_entry_id: "wk_g" } };
+
+  const denied = await runner.runEscalateWake(payload, null);
+  assert.equal(denied.reason, "autonomy_blocked:thalamus_paused");
+
+  mode = "down";
+  const unreachable = await runner.runEscalateWake(payload, null);
+  assert.equal(unreachable.reason, "autonomy_unreachable");
+
+  mode = "allow";
+  const allowed = await runner.runEscalateWake(payload, null);
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.text, "Gate passed.");
+  assert.ok(notes.some((n) => n.note.includes("thalamus_paused")));
+});
+
+await test("handleReflexCommand supports autonomy policy, audit, grant, and revoke", async () => {
+  const replies = [];
+  const fakeMsg = { channel: { id: "999" }, reply: async (t) => replies.push(t) };
+  const fakeBridge = {
+    getAutonomyPolicy: async () => ({
+      ok: true,
+      data: { policy: { paused: false, tier1_actions: ["a"], tier2_actions: ["b"], tier3_hard_lock_actions: ["c"], allowed_self_paths: ["C:/ash-reflex"], granted_actions: ["g1"], audit_count: 4 } }
+    }),
+    getAutonomyAudit: async () => ({
+      ok: true,
+      data: { entries: [{ event_type: "check", action: "public_push", tier: "tier3_ask_first", allowed: false, reason: "tier3_hard_lock" }] }
+    }),
+    grantAutonomy: async (a) => ({ ok: true, data: { added: true, action: a } }),
+    revokeAutonomy: async () => ({ ok: true, data: {} })
+  };
+  const fakeRunner = { getStats: () => ({ enabled: false }) };
+
+  await handleReflexCommand(fakeMsg, "!reflex autonomy", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("Autonomy Policy") && replies.at(-1).includes("`g1`"));
+
+  await handleReflexCommand(fakeMsg, "!reflex autonomy audit 5", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("public_push") && replies.at(-1).includes("tier3_hard_lock"));
+
+  await handleReflexCommand(fakeMsg, "!reflex autonomy grant rotate_logs", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("Promoted `rotate_logs`"));
+
+  await handleReflexCommand(fakeMsg, "!reflex autonomy revoke rotate_logs", { isAdmin: true, bridge: fakeBridge, wakeRunner: fakeRunner });
+  assert.ok(replies.at(-1).includes("Revoked Tier 2 grant for `rotate_logs`"));
+});
+
 console.log(`🎉 All ${passed}/${passed} ash-reflex bridge tests passed!`);

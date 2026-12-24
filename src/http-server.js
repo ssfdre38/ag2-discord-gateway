@@ -1257,6 +1257,40 @@ export function createHttpActuationServer(
           return;
         }
 
+        if (req.method === "GET" && pathname === "/api/reflex/autonomy/policy") {
+          const out = await reflex.getAutonomyPolicy();
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/autonomy/check") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.checkAutonomy(body?.action || "", body?.target);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "POST" && pathname === "/api/reflex/autonomy/grant") {
+          const body = await parseJsonBody(req);
+          const out = await reflex.grantAutonomy(body?.action || "");
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "DELETE" && pathname.startsWith("/api/reflex/autonomy/grants/")) {
+          const action = decodeURIComponent(pathname.slice("/api/reflex/autonomy/grants/".length).trim());
+          const out = await reflex.revokeAutonomy(action);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
+        if (req.method === "GET" && pathname === "/api/reflex/autonomy/audit") {
+          const limit = parseInt(searchParams.get("limit") || "20", 10) || 20;
+          const out = await reflex.getAutonomyAudit(limit);
+          sendJson(res, out.statusCode, out.data);
+          return;
+        }
+
         if (req.method === "GET" && pathname === "/api/reflex/status") {
           const out = await reflex.getStatus();
           sendJson(res, out.statusCode, out.data);

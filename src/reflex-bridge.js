@@ -278,6 +278,28 @@ export class ReflexBridge {
     return this.proxyRequest("POST", `/api/thalamus/ledger/${encodeURIComponent(id)}/note`, { note });
   }
 
+  getAutonomyPolicy() {
+    return this.proxyRequest("GET", "/api/autonomy/policy");
+  }
+
+  checkAutonomy(action, target = undefined) {
+    const body = target ? { action, target } : { action };
+    return this.proxyRequest("POST", "/api/autonomy/check", body);
+  }
+
+  grantAutonomy(action) {
+    return this.proxyRequest("POST", "/api/autonomy/grant", { action });
+  }
+
+  revokeAutonomy(action) {
+    return this.proxyRequest("DELETE", `/api/autonomy/grants/${encodeURIComponent(action)}`);
+  }
+
+  getAutonomyAudit(limit = 20) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    return this.proxyRequest("GET", `/api/autonomy/audit?${params.toString()}`);
+  }
+
   async emitEvent({ source = "gateway", topic, summary, severity = "info", data = undefined }) {
     if (!this.enableReflex || !topic) {
       return { ok: false, skipped: true };

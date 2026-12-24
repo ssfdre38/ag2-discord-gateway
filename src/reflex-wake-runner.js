@@ -136,6 +136,20 @@ export class ReflexWakeRunner {
       return { ok: false, skipped: true, reason: "daily_budget_exhausted" };
     }
 
+    if (this.bridge?.checkAutonomy) {
+      const check = await this.bridge.checkAutonomy("inspect_logs", `reflex-wake:${predicateId}`).catch(() => ({ ok: false }));
+      if (!check?.ok) {
+        await this._safeAnnotate(ledgerId, "deferred: autonomy policy gate unreachable");
+        return { ok: false, skipped: true, reason: "autonomy_unreachable" };
+      }
+      const decision = check.data?.decision || {};
+      if (decision.allowed !== true || decision.requires_approval === true) {
+        const why = decision.reason || "policy_denied";
+        await this._safeAnnotate(ledgerId, `blocked by autonomy gate: ${why}`);
+        return { ok: false, skipped: true, reason: `autonomy_blocked:${why}` };
+      }
+    }
+
     this.inFlight = true;
     this.turnTimestamps.push(now);
 
