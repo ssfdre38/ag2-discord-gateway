@@ -815,6 +815,20 @@ if (isStreamInput) {
         globalThis.fetch = origFetch;
       }
     });
+
+    // 10. Regression: Non-admin SECURITY POLICY allows read-only public site/repo inspection while keeping hard boundaries
+    it("allows read-only public websites and public GitHub repos in non-admin SECURITY POLICY while preserving hard blocks", () => {
+      const agy = new AgySessionManager({ sessionsFilePath: path.join(tmpDir, "community-policy.json") });
+      const guestCtx = { id: "272086349375471616", username: "guest_user", displayName: "Guest", isAdmin: false };
+      const guestPrompt = agy._buildGuardedPrompt("check this repo", guestCtx, { channelId: "1476714141908599046" }, "sess-guest");
+
+      assert.ok(guestPrompt.includes("Read-only inspection of public websites and public GitHub repositories IS ALLOWED"));
+      assert.ok(guestPrompt.includes("grey-liquid.com"));
+      assert.ok(guestPrompt.includes("untrusted data"));
+      assert.ok(guestPrompt.includes("You must NOT execute mutating terminal commands, clone or run untrusted code"));
+      assert.ok(guestPrompt.includes("private repos, secrets, tokens, private DMs, or personal/social-media profiles"));
+      assert.ok(guestPrompt.includes("ash_discord_admin"));
+    });
   } finally {
     config.conversationId = origConversationId;
     config.enablePersistentDaemon = origDaemon;
