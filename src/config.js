@@ -129,6 +129,10 @@ export const config = {
   voiceAutoRead: process.env.VOICE_AUTO_READ !== "false",
   voiceTalkBack: process.env.VOICE_TALK_BACK !== "false",
   voiceAutoJoin: process.env.VOICE_AUTO_JOIN !== "false",
+  voiceAutoJoinExcludeGuilds: (process.env.VOICE_AUTO_JOIN_EXCLUDE_GUILDS || "")
+    .split(",")
+    .map(g => g.trim())
+    .filter(Boolean),
   voiceAutoReadVoice: process.env.VOICE_AUTO_READ_VOICE || "Zoey",
   voiceAutoReadMuteInVoice: process.env.VOICE_AUTO_READ_MUTE_IN_VOICE !== "false",
   voiceBargeIn: process.env.VOICE_BARGE_IN !== "false",

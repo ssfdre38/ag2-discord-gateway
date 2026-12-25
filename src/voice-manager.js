@@ -189,6 +189,11 @@ export class VoiceManager extends EventEmitter {
     this.defaultAutoRead = options.autoRead !== false;
     this.defaultTalkBack = options.talkBack !== false;
     this.defaultAutoJoin = options.autoJoin === true;
+    this.autoJoinExcludeGuilds = new Set(
+      Array.isArray(options.autoJoinExcludeGuilds)
+        ? options.autoJoinExcludeGuilds.map(g => String(g).trim()).filter(Boolean)
+        : []
+    );
     this.defaultListen = options.listen !== false;
 
     this.autoReadSettings = new Map();  // guildId -> { enabled: boolean, channels: Set<string> }
@@ -264,6 +269,9 @@ export class VoiceManager extends EventEmitter {
 
   isAutoJoinEnabled(guildId) {
     if (!this.autoJoinSettings.has(guildId)) {
+      if (this.autoJoinExcludeGuilds.has(String(guildId))) {
+        return false;
+      }
       return this.defaultAutoJoin;
     }
     return this.autoJoinSettings.get(guildId);

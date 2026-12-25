@@ -220,7 +220,8 @@ export function createDiscordBot() {
   const diagramRenderer = getDiagramRenderer();
   const voiceManager = getVoiceManager({
     speechBinPath: config.speechBinPath,
-    autoJoin: config.voiceAutoJoin
+    autoJoin: config.voiceAutoJoin,
+    autoJoinExcludeGuilds: config.voiceAutoJoinExcludeGuilds
   });
   const reactionEngine = getReactionEngine(client, {
     enableAutonomousReactions: config.enableAutonomousReactions
