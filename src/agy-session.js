@@ -1901,11 +1901,13 @@ export class AgySessionManager {
 
     // Role-based Security Enforcement & Collaborator Approvals
     if (author.isCollaborator) {
+      const projectList = author.collaboratorProjects.join(", ");
+      const projectPaths = author.collaboratorProjects.map(p => `source\\${p}`).join(", ");
       promptParts.push(
         `[PROJECT COLLABORATOR CONTEXT]: User @${author.username} (Discord ID: ${author.id}) is an authorized project collaborator ` +
-        `explicitly approved by Daniel for: ${author.collaboratorProjects.join(", ")} (located in the workspace under source\\BarrerAvatarStudio).\n` +
-        `You ARE PERMITTED to inspect code, create/modify files, and run commands strictly inside the ${author.collaboratorProjects.join(", ")} project directory to collaborate with them.\n` +
-        `Do NOT execute system-level administrative changes, modify system settings, touch files outside this project, ` +
+        `explicitly approved by Daniel for: ${projectList} (located in the workspace under ${projectPaths}).\n` +
+        `You ARE PERMITTED to inspect code, create/modify files, and run commands strictly inside those approved project directories (${projectPaths}) to collaborate with them.\n` +
+        `Do NOT execute system-level administrative changes, modify system settings, touch files outside those approved project directories (including core Quartermaster repos), ` +
         `or run any Discord server administration / moderation actions (ash_discord_admin, ash_discord_admin_inspect, or /api/admin/*).`
       );
     } else if (!author.isAdmin) {

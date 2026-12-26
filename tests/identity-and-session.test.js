@@ -97,7 +97,7 @@ it("catches Shane impersonating Daniel via server nickname and flags security al
   assert.strictEqual(ctx.memoryAuthorTag, "@shane#987654321098765432"); // Never pollutes memory with 'Daniel'
 });
 
-it("recognizes Chris as an authorized project collaborator for BarrerAvatarStudio", () => {
+it("recognizes Chris as an authorized project collaborator for BarrerAvatarStudio and quartermaster-chris", () => {
   const chrisUser = {
     id: "1227226205544255498",
     username: "driver_2_gamer",
@@ -116,10 +116,10 @@ it("recognizes Chris as an authorized project collaborator for BarrerAvatarStudi
   assert.strictEqual(ctx.isOwner, false);
   assert.strictEqual(ctx.isImpersonating, false);
   assert.strictEqual(ctx.isCollaborator, true);
-  assert.deepStrictEqual(ctx.collaboratorProjects, ["BarrerAvatarStudio"]);
+  assert.deepStrictEqual(ctx.collaboratorProjects, ["BarrerAvatarStudio", "quartermaster-chris"]);
 });
 
-it("recognizes linked collaborator account 1535362951006126223 for BarrerAvatarStudio", () => {
+it("recognizes linked collaborator account 1535362951006126223 for BarrerAvatarStudio and quartermaster-chris", () => {
   const linkedUser = {
     id: "1535362951006126223",
     username: "chris_alt",
@@ -136,7 +136,19 @@ it("recognizes linked collaborator account 1535362951006126223 for BarrerAvatarS
   assert.strictEqual(ctx.isOwner, false);
   assert.strictEqual(ctx.isImpersonating, false);
   assert.strictEqual(ctx.isCollaborator, true);
-  assert.deepStrictEqual(ctx.collaboratorProjects, ["BarrerAvatarStudio"]);
+  assert.deepStrictEqual(ctx.collaboratorProjects, ["BarrerAvatarStudio", "quartermaster-chris"]);
+});
+
+it("renders dynamic approved project paths in collaborator prompt context", () => {
+  const agy = new AgySessionManager({ sessionsFilePath: null });
+  const chrisCtx = resolveAuthorContext(
+    { id: "1227226205544255498", username: "driver_2_gamer", displayName: "driver_2_gamer" },
+    { displayName: "Chris" }
+  );
+  const prompt = agy._buildGuardedPrompt("set up cinder", chrisCtx, { channelId: "1476714141908599046" }, "sess-chris");
+  assert.ok(prompt.includes("source\\BarrerAvatarStudio"));
+  assert.ok(prompt.includes("source\\quartermaster-chris"));
+  assert.ok(prompt.includes("including core Quartermaster repos"));
 });
 
 it("catches sneaky nickname variations (case insensitive, brackets, ssfdre)", () => {

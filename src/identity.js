@@ -45,10 +45,10 @@ export function resolveAuthorContext(user, member = null) {
 
   // 3. Known Project Collaborators (Explicitly granted by Daniel)
   // Chris (@driver_2_gamer / 1227226205544255498) and linked account (1535362951006126223)
-  // are authorized collaborators on source/BarrerAvatarStudio
+  // are authorized collaborators on source/BarrerAvatarStudio and source/quartermaster-chris
   const collaboratorList = ["1227226205544255498", "1535362951006126223"];
   const isCollaborator = collaboratorList.includes(String(userId));
-  const collaboratorProjects = isCollaborator ? ["BarrerAvatarStudio"] : [];
+  const collaboratorProjects = isCollaborator ? ["BarrerAvatarStudio", "quartermaster-chris"] : [];
 
   return {
     id: userId,
