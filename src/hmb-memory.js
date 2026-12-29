@@ -140,43 +140,77 @@ export function cosineSimilarity(a, b) {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-// ─── Deterministic Semantic Hash Vectorizer ─────────────────────────────────
-export function createSemanticVector(text, dim = DEFAULT_EMBEDDING_DIM) {
+// ─── Stopwords & Memoized Token Hashing (HMB v3 Hybrid) ────────────────────
+const HMB_STOPWORDS = new Set([
+  "the","a","an","is","are","was","were","be","been","being","have","has","had",
+  "do","does","did","will","would","shall","should","may","might","must","can","could",
+  "of","to","in","for","on","with","at","by","from","as","into","through","after","over",
+  "between","out","against","during","without","before","under","around","among",
+  "and","or","but","if","then","else","when","what","which","who","whom","whose","where",
+  "why","how","all","any","both","each","few","more","most","other","some","such","no",
+  "nor","not","only","own","same","so","than","too","very","just","that","this","these",
+  "those","it","its","i","me","my","myself","you","your","we","our","they","them","their",
+  "yes","also","really","much","many","about","get","got","make","made","like","know",
+  "think","want","need","tell","help","one","two","use","used","using","say","said"
+]);
+
+const _wordHashCache = new Map();
+function _cachedHashInfo(token, dim) {
+  const key = token + "|" + dim;
+  let info = _wordHashCache.get(key);
+  if (!info) {
+    const h = fnv1aHash64(token);
+    const s = (fnv1aHash64(token + ":s") & 1n) === 0n ? 1 : -1;
+    info = [Number(h % BigInt(dim)), s];
+    if (_wordHashCache.size < 250000) _wordHashCache.set(key, info);
+  }
+  return info;
+}
+
+export function tokenizeHmbText(text) {
+  if (!text) return [];
+  return String(text).toLowerCase().split(/\W+/).filter(w => w.length > 1 && !HMB_STOPWORDS.has(w));
+}
+
+function _buildTfMap(tokens) {
+  const tf = new Map();
+  for (let i = 0; i < tokens.length; i++) {
+    const w = tokens[i];
+    tf.set(w, (tf.get(w) || 0) + 1);
+  }
+  return tf;
+}
+
+function _vectorFromTf(tf, dim, idfFn) {
   const vec = new Float32Array(dim);
-  if (!text || text.trim().length === 0) return vec;
-
-  const normalized = text.toLowerCase().trim();
-  const words = normalized.split(/\W+/).filter(Boolean);
-
-  // 1. Word and Character Trigram Hashing
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i];
-    const wHash = Number(fnv1aHash64(word) % BigInt(dim));
-    const sign = (fnv1aHash64(word + ":sign") & 1n) === 0n ? 1 : -1;
-    vec[wHash] += 1.5 * sign;
-
-    for (let c = 0; c <= word.length - 3; c++) {
-      const tri = word.slice(c, c + 3);
-      const tHash = Number(fnv1aHash64(tri) % BigInt(dim));
-      vec[tHash] += 0.8;
+  for (const [w, f] of tf.entries()) {
+    const idf = idfFn ? idfFn(w) : 1.0;
+    const wt = (1 + Math.log(f)) * idf;
+    const [b, s] = _cachedHashInfo(w, dim);
+    vec[b] += wt * s * 1.5;
+    if (w.length >= 4) {
+      for (let c = 0; c <= w.length - 3; c++) {
+        const [tb, ts] = _cachedHashInfo(w.slice(c, c + 3), dim);
+        vec[tb] += wt * ts * 0.45;
+      }
     }
   }
-
-  // 2. Continuous Fourier/Frequency Projection (haven-cpp harmony)
-  for (let i = 0; i < dim; i++) {
-    const phase = Number(fnv1aHash64(normalized) % 1000n) * 0.001;
-    vec[i] += Math.sin(i * 0.05 + phase) * 0.25;
-  }
-
-  // 3. L2 Normalization
   let norm = 0;
   for (let i = 0; i < dim; i++) norm += vec[i] * vec[i];
   norm = Math.sqrt(norm);
   if (norm > 1e-9) {
-    for (let i = 0; i < dim; i++) vec[i] /= norm;
+    const inv = 1 / norm;
+    for (let i = 0; i < dim; i++) vec[i] *= inv;
   }
-
   return vec;
+}
+
+// ─── Deterministic Semantic Hash Vectorizer (v3: Stopwords + Signed 3-grams) ─
+export function createSemanticVector(text, dim = DEFAULT_EMBEDDING_DIM, idfFn = null) {
+  if (!text || text.trim().length === 0) return new Float32Array(dim);
+  const tokens = tokenizeHmbText(text);
+  if (tokens.length === 0) return new Float32Array(dim);
+  return _vectorFromTf(_buildTfMap(tokens), dim, idfFn);
 }
 
 // ─── ⚡ HIERARCHICAL MEMORY BANK ENGINE ─────────────────────────────────────
@@ -188,6 +222,52 @@ export class HmbMemoryEngine {
     this.embeddingDim = options.embeddingDim || DEFAULT_EMBEDDING_DIM;
     this.nextId = 1001n;
     this.vaultPath = options.vaultPath || "";
+    this._indexDirty = true;
+    this._bm25Inv = null;
+    this._docLens = null;
+    this._avgDocLen = 1;
+    this._v3Vecs = null;
+    this._df = null;
+  }
+
+  _invalidateIndex() {
+    this._indexDirty = true;
+  }
+
+  _ensureHybridIndex() {
+    if (!this._indexDirty && this._bm25Inv && this._v3Vecs) return;
+    const N = this.memories.length;
+    const inv = new Map();
+    const df = new Map();
+    const docLens = new Int32Array(N);
+    const tfList = new Array(N);
+    let sumLen = 0;
+    for (let i = 0; i < N; i++) {
+      const m = this.memories[i];
+      const toks = tokenizeHmbText((m.concept_name || "") + " " + (m.text_content || ""));
+      docLens[i] = toks.length;
+      sumLen += toks.length;
+      const tf = _buildTfMap(toks);
+      tfList[i] = tf;
+      for (const [w, f] of tf.entries()) {
+        df.set(w, (df.get(w) || 0) + 1);
+        let postings = inv.get(w);
+        if (!postings) { postings = []; inv.set(w, postings); }
+        postings.push([i, f]);
+      }
+    }
+    const idfFn = (w) => {
+      const n = df.get(w) || 0;
+      return Math.log(1 + (N - n + 0.5) / (n + 0.5));
+    };
+    const v3Vecs = new Array(N);
+    for (let i = 0; i < N; i++) v3Vecs[i] = _vectorFromTf(tfList[i], this.embeddingDim, idfFn);
+    this._bm25Inv = inv;
+    this._df = df;
+    this._docLens = docLens;
+    this._avgDocLen = Math.max(1, sumLen / Math.max(1, N));
+    this._v3Vecs = v3Vecs;
+    this._indexDirty = false;
   }
 
   // ─── L0 Working Memory Ring Buffer ───────────────────────────────────────
@@ -246,6 +326,7 @@ export class HmbMemoryEngine {
     };
 
     this.memories.push(fullAnchor);
+    this._invalidateIndex();
     return fullAnchor;
   }
 
@@ -284,15 +365,13 @@ export class HmbMemoryEngine {
   clearMemories() {
     this.memories = [];
     this.nextId = 1001n;
+    this._invalidateIndex();
   }
 
-  // ─── Semantic Top-K Search (Cosine + Salience + Emotional Resonance) ─────
+  // ─── HMB v3 Hybrid Top-K Search (BM25 + IDF Signed 3-gram RRF + Salience) ─
   searchTopK(query, k = 3, minSimilarity = 0.15, options = {}) {
-    if (this.memories.length === 0) return [];
-
-    const queryVec = typeof query === "string"
-      ? createSemanticVector(query, this.embeddingDim)
-      : query;
+    const N = this.memories.length;
+    if (N === 0) return [];
 
     // Category filtering & boost options
     const targetCategories = options.category
@@ -308,39 +387,92 @@ export class HmbMemoryEngine {
         : null;
 
     const categoryBoosts = options.categoryBoosts || null;
+    const catAllowed = (mem) => {
+      if (targetCategories && !targetCategories.includes(mem.category)) return false;
+      if (excludeCategories && excludeCategories.includes(mem.category)) return false;
+      return true;
+    };
+
+    // Raw vector fallback if caller passes a precomputed Float32Array directly
+    if (typeof query !== "string") {
+      const scored = [];
+      for (const mem of this.memories) {
+        if (!mem.embedding || mem.embedding.length === 0 || !catAllowed(mem)) continue;
+        const sim = cosineSimilarity(query, mem.embedding);
+        let score = sim * mem.weight * (0.8 + 0.2 * mem.emotional_salience);
+        if (categoryBoosts && categoryBoosts[mem.category]) score *= categoryBoosts[mem.category];
+        if (score >= minSimilarity) scored.push({ anchor: mem, score, similarity: sim });
+      }
+      scored.sort((a, b) => b.score - a.score);
+      const out = scored.slice(0, k);
+      for (const item of out) item.anchor.access_count = BigInt(item.anchor.access_count) + 1n;
+      return out;
+    }
+
+    this._ensureHybridIndex();
+    const qTokens = tokenizeHmbText(query);
+    if (qTokens.length === 0) return [];
+    const qTf = _buildTfMap(qTokens);
+    const idfFn = (w) => {
+      const n = this._df.get(w) || 0;
+      return Math.log(1 + (N - n + 0.5) / (n + 0.5));
+    };
+    const qVec = _vectorFromTf(qTf, this.embeddingDim, idfFn);
+
+    const k1 = 1.5, b = 0.75;
+    const bmScores = new Float32Array(N);
+    for (const qw of qTf.keys()) {
+      const postings = this._bm25Inv.get(qw);
+      if (!postings) continue;
+      const n = postings.length;
+      const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
+      for (let j = 0; j < postings.length; j++) {
+        const [docIdx, f] = postings[j];
+        const dlen = this._docLens[docIdx];
+        bmScores[docIdx] += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + b * (dlen / this._avgDocLen))));
+      }
+    }
+
+    const vecScores = new Float32Array(N);
+    const candidates = [];
+    for (let i = 0; i < N; i++) {
+      const mem = this.memories[i];
+      if (!catAllowed(mem)) continue;
+      const vSim = cosineSimilarity(qVec, this._v3Vecs[i]);
+      vecScores[i] = vSim;
+      if (bmScores[i] > 0 || vSim >= 0.48) candidates.push(i);
+    }
+    if (candidates.length === 0) return [];
+
+    const bmRanked = candidates.filter(i => bmScores[i] > 0).sort((a, b) => bmScores[b] - bmScores[a]);
+    const vecRanked = candidates.slice().sort((a, b) => vecScores[b] - vecScores[a]);
+    const bmRankMap = new Map();
+    for (let r = 0; r < bmRanked.length; r++) bmRankMap.set(bmRanked[r], r);
+    const vecRankMap = new Map();
+    for (let r = 0; r < vecRanked.length; r++) vecRankMap.set(vecRanked[r], r);
 
     const scored = [];
-
-    for (const mem of this.memories) {
-      if (!mem.embedding || mem.embedding.length === 0) continue;
-
-      if (targetCategories && !targetCategories.includes(mem.category)) {
-        continue;
-      }
-      if (excludeCategories && excludeCategories.includes(mem.category)) {
-        continue;
-      }
-
-      const sim = cosineSimilarity(queryVec, mem.embedding);
-      // Formula matching haven-cpp: sim * weight * (0.8 + 0.2 * emotional_salience)
-      let score = sim * mem.weight * (0.8 + 0.2 * mem.emotional_salience);
-
-      if (categoryBoosts && categoryBoosts[mem.category]) {
-        score *= categoryBoosts[mem.category];
-      }
-
+    for (let c = 0; c < candidates.length; c++) {
+      const i = candidates[c];
+      const mem = this.memories[i];
+      const bmR = bmRankMap.get(i);
+      const vR = vecRankMap.get(i);
+      const vSim = vecScores[i];
+      const base = bmScores[i] > 0
+        ? (0.75 * (((bmR !== undefined ? 0.75 / (60 + bmR + 1) : 0) + (vR !== undefined ? 0.25 / (60 + vR + 1) : 0)) * 61.0) + 0.25 * Math.max(0, vSim))
+        : Math.max(0, vSim) * 0.72;
+      let score = base * mem.weight * (0.8 + 0.2 * mem.emotional_salience);
+      if (categoryBoosts && categoryBoosts[mem.category]) score *= categoryBoosts[mem.category];
       if (score >= minSimilarity) {
-        scored.push({ anchor: mem, score, similarity: sim });
+        scored.push({ anchor: mem, score, similarity: vSim, bm25: bmScores[i] });
       }
     }
 
     scored.sort((a, b) => b.score - a.score);
-
     const results = scored.slice(0, k);
     for (const item of results) {
       item.anchor.access_count = BigInt(item.anchor.access_count) + 1n;
     }
-
     return results;
   }
 
@@ -586,6 +718,7 @@ export class HmbMemoryEngine {
       }
 
       this.memories = newMemories;
+      this._invalidateIndex();
       return true;
     } catch (err) {
       console.error(`[HMB Error] Failed to load .hmb: ${err.message}`);
