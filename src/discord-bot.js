@@ -1278,19 +1278,24 @@ export function createDiscordBot() {
       const raw = cleanText.replace(/^!?remember\s+/i, "").trim();
       const { category, concept, content } = parseMemoryTag(raw);
 
-      if (!concept) {
+      if (!concept || (typeof hmb.isPlaceholderAnchor === "function" && hmb.isPlaceholderAnchor(category, concept, content))) {
         await message.reply("⚠️ **Usage**: `!remember [category] <concept> | <content>` (e.g. `!remember SEMANTIC | Server Lore | Shane founded Gaming2Gamers`)");
         return;
       }
 
-      const anchor = hmb.addMemory({
+      const existing = typeof hmb.findDuplicateAnchor === "function"
+        ? hmb.findDuplicateAnchor(category, concept, content)
+        : null;
+      const anchor = existing || hmb.addMemory({
         concept_name: concept,
         text_content: content,
         category,
         weight: category === "CORE_IDENTITY" ? 1.0 : category === "SEMANTIC" ? 0.95 : 0.90,
         emotional_salience: category === "EMOTIONAL" ? 1.0 : 0.95
       });
-      hmb.saveToHmb(config.hmbVaultPath);
+      if (!existing) {
+        hmb.saveToHmb(config.hmbVaultPath);
+      }
 
       await message.reply(
         `🧠 **Memory Anchor Committed to 64-Bit Vault**:\n` +
@@ -1765,6 +1770,16 @@ export function createDiscordBot() {
             const tagBody = memMatch[1].trim();
             const { category, concept, content } = parseMemoryTag(tagBody);
             if (concept && content && config.enableHmb) {
+              if (typeof hmb.isPlaceholderAnchor === "function" && hmb.isPlaceholderAnchor(category, concept, content)) {
+                continue;
+              }
+              const existing = typeof hmb.findDuplicateAnchor === "function"
+                ? hmb.findDuplicateAnchor(category, concept, content)
+                : null;
+              if (existing) {
+                console.log(`[HMB Auto-Commit] Deduplicated against existing anchor #${existing.id} [${category}]: "${concept}"`);
+                continue;
+              }
               const anchor = hmb.addMemory({
                 concept_name: concept,
                 text_content: content,

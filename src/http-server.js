@@ -537,18 +537,41 @@ export function createHttpActuationServer(
         return;
       }
 
-      // 5. Commit Memory Anchor to HMB
+      // 5. Commit Memory Anchor to HMB (idempotent + placeholder-guarded)
       if (req.method === "POST" && pathname === "/api/remember") {
         const body = await parseJsonBody(req);
         if (!body.concept || !body.content) {
           sendJson(res, 400, { ok: false, error: "Fields 'concept' and 'content' are required." });
           return;
         }
+        const reqCategory = body.category || "EPISODIC";
+        if (typeof hmb.isPlaceholderAnchor === "function" && hmb.isPlaceholderAnchor(reqCategory, body.concept, body.content)) {
+          sendJson(res, 400, { ok: false, error: "Rejected placeholder memory anchor." });
+          return;
+        }
+        const existing = typeof hmb.findDuplicateAnchor === "function"
+          ? hmb.findDuplicateAnchor(reqCategory, body.concept, body.content)
+          : null;
+        if (existing) {
+          sendJson(res, 200, {
+            ok: true,
+            deduplicated: true,
+            anchor: {
+              id: existing.id.toString(),
+              concept: existing.concept_name,
+              content: existing.text_content,
+              category: existing.category,
+              weight: existing.weight
+            },
+            totalAnchors: hmb.getMemoryCount()
+          });
+          return;
+        }
 
         const anchor = hmb.addMemory({
           concept_name: body.concept,
           text_content: body.content,
-          category: body.category || "EPISODIC",
+          category: reqCategory,
           weight: typeof body.weight === "number" ? body.weight : 1.0,
           emotional_salience: typeof body.emotionalSalience === "number" ? body.emotionalSalience : 0.95
         });
@@ -557,6 +580,7 @@ export function createHttpActuationServer(
 
         sendJson(res, 200, {
           ok: true,
+          deduplicated: false,
           anchor: {
             id: anchor.id.toString(),
             concept: anchor.concept_name,

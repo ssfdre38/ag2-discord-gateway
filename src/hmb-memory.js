@@ -288,6 +288,31 @@ export class HmbMemoryEngine {
   }
 
   // ─── L1 / L2 Anchors Management ──────────────────────────────────────────
+  isPlaceholderAnchor(category, conceptName, textContent) {
+    const cat = String(category || "").trim().toUpperCase();
+    const c = String(conceptName || "").trim().toLowerCase();
+    const t = String(textContent || "").trim().toLowerCase();
+    if (!c || !t) return true;
+    if (cat === "CATEGORY") return true;
+    if (c === "..." || c === "concept" || c === "concept title" || c === "title" || c === "category") return true;
+    if (t === "..." || t === "content" || t === "content to preserve" || t === "category | content") return true;
+    return false;
+  }
+
+  findDuplicateAnchor(category, conceptName, textContent) {
+    const normCat = normalizeHmbCategory(category || "EPISODIC");
+    const normConcept = String(conceptName || "").trim().toLowerCase().replace(/\s+/g, " ");
+    const normContent = String(textContent || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (!normConcept || !normContent) return null;
+    for (const m of this.memories) {
+      if (m.category !== normCat) continue;
+      const mc = String(m.concept_name || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const mt = String(m.text_content || "").trim().toLowerCase().replace(/\s+/g, " ");
+      if (mc === normConcept && mt === normContent) return m;
+    }
+    return null;
+  }
+
   addMemory(anchor) {
     const id = anchor.id !== undefined ? BigInt(anchor.id) : this.nextId++;
     if (id >= this.nextId) this.nextId = id + 1n;
