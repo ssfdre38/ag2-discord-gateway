@@ -911,6 +911,13 @@ export async function handleInteraction(interaction, ctx) {
 
       // 0. [🛑 Stop Run]
       if (customId === "btn_stop_turn" || customId.startsWith("btn_stop_turn_")) {
+        if (!authorContext.isAdmin && !authorContext.isCollaborator) {
+          await interaction.reply({
+            content: "⛔ **Permission Denied**: Only authorized administrators or collaborators can halt an active run.",
+            ephemeral: true
+          });
+          return;
+        }
         const result = agy.interrupt(interaction.channelId);
         if (result.success) {
           await interaction.reply({
@@ -997,7 +1004,7 @@ export async function handleInteraction(interaction, ctx) {
             `• **Bot Tag**: \`${client.user.tag}\`\n` +
             `• **Active Engine**: \`${engineSummary}\`\n` +
             `• **Bound Session**: \`${agy.getSessionId() || "Dynamic (Auto-retained)"}\`\n` +
-            `• **HMB Anchors**: \`${hmb.getMemoryCount()}\` (${config.hmbVaultPath})\n` +
+            `• **HMB Anchors**: \`${hmb.getMemoryCount()}\`${authorContext.isAdmin ? ` (${config.hmbVaultPath})` : ""}\n` +
             `• **Voice Channel**: ${voiceStatus?.connected ? `Connected (${voiceStatus.playerState}) 🎙️` : "Disconnected 🔇"}\n` +
             `• **Process Memory**: RSS: \`${rssMb} MB\` | Heap: \`${heapMb} MB\`\n` +
             `• **Uptime**: \`${(process.uptime() / 60).toFixed(1)} mins\``,
@@ -1208,13 +1215,20 @@ export async function handleInteraction(interaction, ctx) {
               `  👑 **CORE_IDENTITY**: \`${stats.CORE_IDENTITY}\` (Immutable identity & foundational bonds)\n` +
               `  📜 **EPISODIC**: \`${stats.EPISODIC}\` (Milestones, interactions & events)\n` +
               `  📚 **SEMANTIC**: \`${stats.SEMANTIC}\` (Knowledge base, technical specs & lore)\n` +
-              `  💖 **EMOTIONAL**: \`${stats.EMOTIONAL}\` (Sentiments, preferences & resonance)\n` +
-              `• **Vault File**: \`${config.hmbVaultPath}\``
+              `  💖 **EMOTIONAL**: \`${stats.EMOTIONAL}\` (Sentiments, preferences & resonance)` +
+              (authorContext.isAdmin ? `\n• **Vault File**: \`${config.hmbVaultPath}\`` : "")
           });
           return;
         }
 
         if (sub === "recall") {
+          if (!authorContext.isAdmin) {
+            await interaction.reply({
+              content: "⛔ **Permission Denied**: Only authorized administrators can query the private HMB memory vault.",
+              ephemeral: true
+            });
+            return;
+          }
           const query = interaction.options.getString("query");
           const category = interaction.options.getString("category");
           const results = hmb.searchTopK(query, 3, 0.10, { category });

@@ -120,4 +120,34 @@ test("🛡️ AG2 DISCORD GATEWAY // SECURITY HARDENING TESTS", async (t) => {
     const openGuard = new SecurityGuard({});
     assert.strictEqual(openGuard.verifyHttpAuth({ headers: {} }), true);
   });
+
+  await t.test("Outbound DLP: Scrubs credentials everywhere, paths/IPs/private app name outside admin DM", () => {
+    const sample = "pairingToken=abcdef1234567890 path C:\\Users\\admin\\source\\secret.txt ip 100.95.198.162 app Pocket Ash key AIzaSyD123456789012345678901234567890";
+
+    // Public/non-admin turn: all sensitive tokens, paths, IPs, and private app name scrubbed
+    const pub = guard.sanitizeOutboundText(sample, { isAdmin: false, isDM: false });
+    assert.ok(!pub.includes("abcdef1234567890"));
+    assert.ok(!pub.includes("Users\\admin"));
+    assert.ok(!pub.includes("100.95.198.162"));
+    assert.ok(!/Pocket\s+Ash/i.test(pub));
+    assert.ok(!pub.includes("AIzaSyD"));
+    assert.ok(pub.includes("[redacted]"));
+    assert.ok(pub.includes("[local-path]"));
+    assert.ok(pub.includes("[private-ip]"));
+    assert.ok(pub.includes("[private mobile app]"));
+    assert.ok(pub.includes("[redacted-key]"));
+
+    // Admin public channel: still scrubs paths/IPs/private app name + credentials
+    const adminPub = guard.sanitizeOutboundText(sample, { isAdmin: true, isDM: false });
+    assert.ok(!/Pocket\s+Ash/i.test(adminPub));
+    assert.ok(!adminPub.includes("100.95.198.162"));
+    assert.ok(!adminPub.includes("abcdef1234567890"));
+
+    // Admin private DM: keeps workspace paths/app name intact, still scrubs raw leaked credentials
+    const adminDm = guard.sanitizeOutboundText(sample, { isAdmin: true, isDM: true });
+    assert.ok(adminDm.includes("Pocket Ash"));
+    assert.ok(adminDm.includes("100.95.198.162"));
+    assert.ok(!adminDm.includes("abcdef1234567890"));
+    assert.ok(!adminDm.includes("AIzaSyD"));
+  });
 });

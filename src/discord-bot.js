@@ -601,14 +601,13 @@ export function createDiscordBot() {
       const lastChime = lastChimeByChannel.get(message.channelId) || 0;
 
       if (now - lastChime >= config.ambientCooldownMs) {
-        const topMemories = config.enableHmb
-          ? hmb.searchTopK(cleanText, 1, config.ambientMinSalience)
-          : [];
+        // Never leak admin HMB vault anchors into public ambient prompts
+        const topMemories = [];
         const isCuriousRemark = /\?$/.test(cleanText.trim()) &&
           cleanText.length >= 20 &&
           /(game|gaming|lore|ash|bot|ai|code|dev|shane|daniel|music|mod)/i.test(cleanText);
 
-        if (topMemories.length > 0 || isCuriousRemark) {
+        if (isCuriousRemark) {
           lastChimeByChannel.set(message.channelId, now);
 
           turnQueue = turnQueue.then(async () => {
@@ -836,6 +835,10 @@ export function createDiscordBot() {
 
     // ─── Turn Interruption Commands (!stop / !cancel / !abort) ───────────────
     if (commandLower === "!stop" || commandLower === "!cancel" || commandLower === "!abort" || commandLower === "stop" || commandLower === "cancel") {
+      if (!authorContext.isAdmin && !authorContext.isCollaborator) {
+        await message.reply("⛔ **Permission Denied**: Only authorized administrators or collaborators can halt an active run.");
+        return;
+      }
       const res = agy.interrupt(message.channelId);
       if (res.success) {
         await message.reply(`🛑 **Run Halted by ${authorName}**: Execution stopped after ${(res.elapsedMs / 1000).toFixed(1)}s.`);
@@ -1300,6 +1303,10 @@ export function createDiscordBot() {
     }
 
     if (commandLower.startsWith("!recall ") || commandLower.startsWith("recall ")) {
+      if (!isAdmin) {
+        await message.reply("⛔ **Permission Denied**: Only authorized administrators can query the private HMB memory vault.");
+        return;
+      }
       const rawQuery = cleanText.replace(/^!?recall\s+/i, "").trim();
       if (!rawQuery) {
         await message.reply("⚠️ **Usage**: `!recall [category] <query>` (e.g. `!recall [SEMANTIC] temporal cortex`)");
@@ -1634,9 +1641,12 @@ export function createDiscordBot() {
       try {
         let promptToSend = cleanPromptText;
         if (config.enableHmb) {
-          const memoryContext = hmb.buildContextInjection(cleanPromptText, config.hmbTopK);
-          if (memoryContext) {
-            promptToSend = `${memoryContext}${cleanPromptText}`;
+          // Strict tenant isolation: never inject Daniel's private admin HMB vault into non-admin turns
+          if (authorContext.isAdmin) {
+            const memoryContext = hmb.buildContextInjection(cleanPromptText, config.hmbTopK);
+            if (memoryContext) {
+              promptToSend = `${memoryContext}${cleanPromptText}`;
+            }
           }
           hmb.pushTurn("user", authorContext.memoryAuthorTag, cleanPromptText);
         }
@@ -1704,9 +1714,13 @@ export function createDiscordBot() {
             const now = Date.now();
             if (now - lastEditTime >= config.throttleMs) {
               const maxStreamLen = config.maxChunkLength || 1950;
-              const textToDisplay = buffer.length > maxStreamLen
+              const rawDisplay = buffer.length > maxStreamLen
                 ? buffer.slice(0, maxStreamLen) + " …"
                 : buffer;
+              const textToDisplay = securityGuard.sanitizeOutboundText(rawDisplay, {
+                isAdmin: authorContext.isAdmin,
+                isDM
+              });
               try {
                 await replyMessage.edit({ content: textToDisplay, components: stopComponents });
                 lastEditTime = now;
@@ -1856,11 +1870,15 @@ export function createDiscordBot() {
           // Custom Emojis Resolution (:name: -> <:name:id> or <a:name:id>)
           const finalContent = reactionEngine.resolveCustomEmojis(textWithoutStickers, message.guild);
 
+          const safeFinalContent = securityGuard.sanitizeOutboundText(finalContent, {
+            isAdmin: authorContext.isAdmin,
+            isDM
+          });
           if (config.enableHmb) {
-            hmb.pushTurn("assistant", client.user.username, finalContent);
+            hmb.pushTurn("assistant", client.user.username, safeFinalContent);
           }
 
-          const { cleanText: finalClean, filesToAttach } = mediaPipeline.extractOutgoingMedia(finalContent);
+          const { cleanText: finalClean, filesToAttach } = mediaPipeline.extractOutgoingMedia(safeFinalContent);
           const allFilesToAttach = [...filesToAttach, ...diagramFiles, ...generatedImageFiles, ...generatedAudioFiles];
           const interactiveComponents = [createInteractiveButtons()];
           const maxChunkLength = config.maxChunkLength || 1950;

@@ -153,6 +153,33 @@ export class SecurityGuard {
 
     return false;
   }
+
+  /**
+   * Outbound DLP shield for public channels and non-admin turns.
+   * Never alters private admin DM content (except raw credential leakage).
+   */
+  sanitizeOutboundText(text = "", { isAdmin = false, isDM = false } = {}) {
+    let out = String(text ?? "");
+    if (!out) return out;
+
+    // 1. Always scrub literal credential assignments & tokens everywhere
+    out = out.replace(/\b(pairingToken|GATEWAY_API_KEY|DISCORD_TOKEN|AG2_HTTP_API_KEY)\s*[:=]\s*["']?[A-Za-z0-9._\-]{12,}["']?/gi, "$1=[redacted]");
+    out = out.replace(/\bAIza[0-9A-Za-z_\-]{30,}\b/g, "[redacted-key]");
+
+    // Private admin DM is exempt from workspace/product redactions
+    if (isAdmin && isDM) {
+      return out;
+    }
+
+    // 2. Scrub host local user paths and CGNAT/NetBird private IPs
+    out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+admin(?:[\\/]+[^\s"'`\])>,;]+)*/gi, "[local-path]");
+    out = out.replace(/\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/g, "[private-ip]");
+
+    // 3. Keep private mobile app name out of public/non-admin channels
+    out = out.replace(/\bPocket\s+Ash\b/gi, "[private mobile app]");
+
+    return out;
+  }
 }
 
 let defaultSecurityGuard = null;
