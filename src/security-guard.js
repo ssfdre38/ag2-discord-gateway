@@ -9,6 +9,7 @@
  * ══════════════════════════════════════════════════════════════════════
  */
 
+import crypto from "crypto";
 import path from "path";
 
 // Injection patterns targeting system overrides, jailbreaks, and prompt leakage
@@ -137,18 +138,25 @@ export class SecurityGuard {
    */
   verifyHttpAuth(req) {
     if (!this.httpApiKey) {
-      return true; // No key configured: default loopback trust
+      // Only trust direct loopback callers when no API key is explicitly configured
+      const remote = String(req?.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+      return remote === "127.0.0.1" || remote === "::1";
     }
+
+    const expected = Buffer.from(String(this.httpApiKey), "utf8");
+    const safeMatch = (candidate) => {
+      const actual = Buffer.from(String(candidate || ""), "utf8");
+      return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    };
 
     const authHeader = req.headers["authorization"] || "";
     if (authHeader.startsWith("Bearer ")) {
-      const token = authHeader.slice(7).trim();
-      return token === this.httpApiKey;
+      return safeMatch(authHeader.slice(7).trim());
     }
 
     const apiKeyHeader = req.headers["x-api-key"] || "";
     if (apiKeyHeader) {
-      return apiKeyHeader === this.httpApiKey;
+      return safeMatch(apiKeyHeader);
     }
 
     return false;

@@ -73,12 +73,48 @@ export function createHttpActuationServer(
     });
   };
 
-  const sendJson = (res, statusCode, data) => {
+  const allowedHosts = new Set([
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    ...(config.httpHost && config.httpHost !== "0.0.0.0" ? [String(config.httpHost).toLowerCase()] : [])
+  ]);
+
+  const isTrustedHost = (hostHeader = "") => {
+    const raw = String(hostHeader || "").trim().toLowerCase();
+    if (!raw) return false;
+    const hostname = raw.startsWith("[")
+      ? raw.slice(1, raw.indexOf("]"))
+      : raw.split(":")[0];
+    return allowedHosts.has(hostname);
+  };
+
+  const isTrustedOrigin = (origin = "") => {
+    if (!origin) return true; // Non-browser local caller
+    try {
+      const u = new URL(origin);
+      return allowedHosts.has(u.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+
+  const corsHeadersFor = (origin = "") => {
+    const headers = { "X-Content-Type-Options": "nosniff" };
+    if (origin && isTrustedOrigin(origin)) {
+      headers["Access-Control-Allow-Origin"] = origin;
+      headers["Vary"] = "Origin";
+      headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+      headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key, X-Reflex-Secret";
+    }
+    return headers;
+  };
+
+  const sendJson = (res, statusCode, data, origin = "") => {
+    const effOrigin = origin || res.req?.headers?.origin || "";
     res.writeHead(statusCode, {
       "Content-Type": "application/json; charset=utf-8",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type"
+      ...corsHeadersFor(effOrigin)
     });
     res.end(JSON.stringify(data, null, 2));
   };
@@ -109,12 +145,18 @@ export function createHttpActuationServer(
   };
 
   const server = http.createServer(async (req, res) => {
+    const origin = req.headers.origin || "";
+    if (!isTrustedHost(req.headers.host)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden host." });
+      return;
+    }
+    if (origin && !isTrustedOrigin(origin)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden origin." });
+      return;
+    }
+
     if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type"
-      });
+      res.writeHead(204, corsHeadersFor(origin));
       res.end();
       return;
     }
